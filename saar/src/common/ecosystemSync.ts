@@ -18,18 +18,18 @@ export function loadEcosystemSyncConfig(): EcosystemSyncConfig {
     if (!raw) {
       return {
         googleOAuthClientId: '',
-        sutramandalUrl: 'https://project-sutra.github.io/Ekam'
+        sutramandalUrl: 'https://project-vayga.github.io/Ekam'
       };
     }
     const parsed = JSON.parse(raw) as Partial<EcosystemSyncConfig>;
     return {
       googleOAuthClientId: parsed.googleOAuthClientId || '',
-      sutramandalUrl: parsed.sutramandalUrl || 'https://project-sutra.github.io/Ekam'
+      sutramandalUrl: parsed.sutramandalUrl || 'https://project-vayga.github.io/Ekam'
     };
   } catch {
     return {
       googleOAuthClientId: '',
-      sutramandalUrl: 'https://project-sutra.github.io/Ekam'
+      sutramandalUrl: 'https://project-vayga.github.io/Ekam'
     };
   }
 }
@@ -322,7 +322,7 @@ export async function requestGoogleDriveToken(clientId: string): Promise<string>
   // On Android Capacitor APK (https://localhost), embedded WebView popups are blocked by Google (disallowed_useragent).
   // Launch Google OAuth in the device's real Chrome browser and accept the returned redirect URL / token.
   if (isCapacitorNative()) {
-    const redirectUri = 'https://project-sutra.github.io/Ekam';
+    const redirectUri = 'https://project-vayga.github.io/Ekam';
     const authUrl =
       'https://accounts.google.com/o/oauth2/v2/auth' +
       `?client_id=${encodeURIComponent(clientId)}` +
@@ -441,7 +441,7 @@ export async function handoffToSutramandal(
     // clipboard may require user gesture on some WebViews
   }
 
-  const cleanBase = (sutramandalBaseUrl || 'https://project-sutra.github.io/Ekam').replace(/\/+$/, '');
+  const cleanBase = (sutramandalBaseUrl || 'https://project-vayga.github.io/Ekam').replace(/\/+$/, '');
   const encoded = encodeURIComponent(jsonStr);
   if (encoded.length <= 14000) {
     await openExternalUrlSafely(`${cleanBase}/#saar_import=${encoded}`);
