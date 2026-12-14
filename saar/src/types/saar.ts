@@ -88,6 +88,14 @@ export interface ArtifactTranslationEntry extends ArtifactModelMeta {
   createdAtIso: string;
 }
 
+/**
+ * Rambler-style intent-first polished prose linked directly to its parent Shruti transcript.
+ */
+export interface ArtifactPolishedEntry extends ArtifactModelMeta {
+  text: string;
+  createdAtIso: string;
+}
+
 export type LanguageGroup = 'primary' | 'indic' | 'international';
 
 export interface SaarLanguageConfig {
@@ -110,6 +118,8 @@ export interface ShrutiArtifact extends ArtifactModelMeta {
   languageHint: string;
   transcript: string;
   createdAtIso: string;
+  /** Rambler-style polished draft linked directly to this original Shruti script */
+  polished?: ArtifactPolishedEntry;
   /** Translations linked directly to this original Shruti script, keyed by BCP-47 langCode */
   translations?: Record<string, ArtifactTranslationEntry>;
 }
