@@ -12,24 +12,38 @@ const GDRIVE_TOKEN_EXP_KEY = 'saar_gdrive_token_exp_v2';
 const SAAR_DRIVE_FOLDER_NAME = 'Saar Vault';
 const SAAR_BACKUP_FILE_NAME = 'saar-vault-backup.json';
 
+const DEFAULT_MANDALA_URL = 'https://project-vayga.github.io/Sutramandal';
+
+function normalizeMandalaUrl(rawUrl?: string): string {
+  const trimmed = (rawUrl || '').trim().replace(/\/+$/, '');
+  if (
+    !trimmed ||
+    trimmed.toLowerCase() === 'https://project-vayga.github.io/ekam' ||
+    trimmed.toLowerCase().includes('project-sutra.github.io/sutramandal')
+  ) {
+    return DEFAULT_MANDALA_URL;
+  }
+  return trimmed;
+}
+
 export function loadEcosystemSyncConfig(): EcosystemSyncConfig {
   try {
     const raw = window.localStorage.getItem(ECOSYSTEM_CFG_KEY);
     if (!raw) {
       return {
         googleOAuthClientId: '',
-        sutramandalUrl: 'https://project-vayga.github.io/Ekam'
+        sutramandalUrl: DEFAULT_MANDALA_URL
       };
     }
     const parsed = JSON.parse(raw) as Partial<EcosystemSyncConfig>;
     return {
       googleOAuthClientId: parsed.googleOAuthClientId || '',
-      sutramandalUrl: parsed.sutramandalUrl || 'https://project-vayga.github.io/Ekam'
+      sutramandalUrl: normalizeMandalaUrl(parsed.sutramandalUrl)
     };
   } catch {
     return {
       googleOAuthClientId: '',
-      sutramandalUrl: 'https://project-vayga.github.io/Ekam'
+      sutramandalUrl: DEFAULT_MANDALA_URL
     };
   }
 }
@@ -441,13 +455,13 @@ export async function handoffToSutramandal(
     // clipboard may require user gesture on some WebViews
   }
 
-  const cleanBase = (sutramandalBaseUrl || 'https://project-vayga.github.io/Ekam').replace(/\/+$/, '');
+  const cleanBase = normalizeMandalaUrl(sutramandalBaseUrl);
   const encoded = encodeURIComponent(jsonStr);
   if (encoded.length <= 14000) {
     await openExternalUrlSafely(`${cleanBase}/#saar_import=${encoded}`);
-    return `SENT TO SUTRAMANDAL: "${title}" (opened + copied to clipboard).`;
+    return `SENT TO MANDALA: "${title}" (opened + copied to clipboard).`;
   }
 
   await openExternalUrlSafely(cleanBase);
-  return 'SUTRAMANDAL OPENED: Large map copied to clipboard — paste inside Sutramandal.';
+  return 'MANDALA OPENED: Large map copied to clipboard — paste inside Mandala.';
 }
