@@ -2151,7 +2151,7 @@ export const SaarApp: React.FC = () => {
       );
       setStatusNote(msg.toUpperCase());
     } catch (err) {
-      setStatusNote(`Error: ${err instanceof Error ? err.message : 'Sutramandal handoff failed'}`);
+      setStatusNote(`Error: ${err instanceof Error ? err.message : 'Mandala handoff failed'}`);
     }
   }
 
@@ -2583,14 +2583,14 @@ export const SaarApp: React.FC = () => {
           className="saar-menu-item"
           onClick={() => handleMindmapExport(title, content, stage, 'sutramandal')}
         >
-          <span>Sutramandal File</span>
+          <span>Mandala File</span>
           <small>.JSON</small>
         </button>
         <button
           className="saar-menu-item"
           onClick={() => handleSendToSutramandal(title, content, stage)}
         >
-          <span>Open in Sutramandal</span>
+          <span>Open in Mandala</span>
           <small>↗ APP</small>
         </button>
       </div>
