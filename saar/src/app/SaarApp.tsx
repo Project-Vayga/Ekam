@@ -1796,6 +1796,14 @@ export const SaarApp: React.FC = () => {
     const pureLocalShrutiOnly =
       runMode === 'shruti_only' && shrutiModel?.protocol === 'local';
 
+    // Block cloud stages when Airplane / Offline Mode is active
+    if (isOfflineMode && !pureLocalShrutiOnly) {
+      setStatusNote(
+        'AIRPLANE MODE: Cloud models are paused offline. Tap "Go Online & Sync" to run cloud stages.'
+      );
+      return;
+    }
+
     // Prompt Key Vault unlock upfront before running any cloud stage in the pipeline
     if (!yantraRegistry.isVaultUnlocked() && !pureLocalShrutiOnly) {
       openKeyVaultUnlockPrompt(
