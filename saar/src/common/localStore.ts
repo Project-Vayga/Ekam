@@ -18,6 +18,7 @@ export interface ByokKeys {
 export const EMPTY_VAULT_STATE: SaarVaultState = {
   audios: [],
   pdfs: [],
+  sketches: [],
   shrutis: [],
   smarans: [],
   mannans: [],
@@ -123,7 +124,12 @@ export function pruneVaultStateWithTombstones(state: SaarVaultState): SaarVaultS
     (p) => p && !deletedIds[p.id]
   );
 
+  const sketches = (Array.isArray(state.sketches) ? state.sketches : []).filter(
+    (sk) => sk && !deletedIds[sk.id]
+  );
+
   const livePdfIds = new Set(pdfs.map((p) => p.id));
+  const liveSketchIds = new Set(sketches.map((sk) => sk.id));
 
   const mannans = (Array.isArray(state.mannans) ? state.mannans : [])
     .filter((m) => {
@@ -146,12 +152,16 @@ export function pruneVaultStateWithTombstones(state: SaarVaultState): SaarVaultS
         : [],
       sourcePdfIds: Array.isArray(m.sourcePdfIds)
         ? m.sourcePdfIds.filter((pid) => !deletedIds[pid] && livePdfIds.has(pid))
+        : [],
+      sourceSketchIds: Array.isArray(m.sourceSketchIds)
+        ? m.sourceSketchIds.filter((skid) => !deletedIds[skid] && liveSketchIds.has(skid))
         : []
     }));
 
   return {
     audios,
     pdfs,
+    sketches,
     shrutis,
     smarans,
     mannans,
@@ -207,6 +217,7 @@ export async function loadVaultState(workspaceId?: string): Promise<SaarVaultSta
     return pruneVaultStateWithTombstones({
       audios: Array.isArray(parsed.audios) ? parsed.audios : [],
       pdfs: Array.isArray(parsed.pdfs) ? parsed.pdfs : [],
+      sketches: Array.isArray(parsed.sketches) ? parsed.sketches : [],
       shrutis: Array.isArray(parsed.shrutis) ? parsed.shrutis : [],
       smarans: Array.isArray(parsed.smarans) ? parsed.smarans : [],
       mannans: Array.isArray(parsed.mannans) ? parsed.mannans : [],
