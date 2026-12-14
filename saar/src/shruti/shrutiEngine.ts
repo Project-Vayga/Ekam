@@ -796,11 +796,18 @@ async function runGeminiInteractionsLongForm(
 
   const multimodalPrompt = `You are Shruti, a precision audio transcription engine. ${langInstruction} ${speakerInstruction} Return only the clean transcript text.`;
 
+  const useBackground = durationSec !== null && durationSec > 600;
+
   const buildRequestBody = (continuationToken?: string): Record<string, unknown> => {
     const body: Record<string, unknown> = {
-      model: modelId,
-      background: true
+      model: modelId
     };
+
+    // Only use async background polling for long-form recordings (>10 min);
+    // short/medium clips run synchronously per Gemini Transcribe 1 quickstart.
+    if (useBackground) {
+      body.background = true;
+    }
 
     if (continuationToken) {
       body.continuation_token = continuationToken;
@@ -815,11 +822,17 @@ async function runGeminiInteractionsLongForm(
         }
       ];
 
-      // Smart Mode (no filler words) by default; Verbatim + speaker diarization only when Samwad/multi-speaker <= 15m
+      // Use verbatim + word timestamps by default (avoids gemini-transcribe-1's empty/dropped-segment
+      // bug in smart mode and preserves spoken edit cues for Saar's Rambler Polish).
+      const modeConfig: Record<string, unknown> = {
+        type: 'verbatim',
+        timestamp_granularities: ['word']
+      };
+      if (effectiveDiarize) {
+        modeConfig.diarization_mode = 'speaker';
+      }
       const transcriptionConfig: Record<string, unknown> = {
-        mode: effectiveDiarize
-          ? { type: 'verbatim', diarization_mode: 'speaker' }
-          : 'smart'
+        mode: modeConfig
       };
       if (languageCodes) {
         transcriptionConfig.language_codes = languageCodes;
