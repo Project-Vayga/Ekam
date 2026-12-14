@@ -58,6 +58,16 @@ export interface PdfSourceItem {
   addedAtIso: string;
 }
 
+export interface SketchSourceItem {
+  id: string;
+  title: string;
+  /** Optional caption or diagram notes so both multimodal and text-only models can synthesize it */
+  caption?: string;
+  /** Baked PNG data URL of the hand-drawn sketch */
+  dataUrl: string;
+  createdAtIso: string;
+}
+
 export interface ArtifactModelMeta {
   requestedModelId?: string;
   /** Actual resolved model ID reported by provider response.model or streaming chunk.model */
@@ -136,6 +146,7 @@ export interface MannanSynthesis extends ArtifactModelMeta {
   sourceAudioIds: string[];
   sourceSmaranIds: string[];
   sourcePdfIds: string[];
+  sourceSketchIds?: string[];
   /** Canonical English synthesis */
   bodyMarkdown: string;
   updatedAtIso: string;
@@ -144,6 +155,7 @@ export interface MannanSynthesis extends ArtifactModelMeta {
 export interface SaarVaultState {
   audios: AudioRecordItem[];
   pdfs: PdfSourceItem[];
+  sketches?: SketchSourceItem[];
   shrutis: ShrutiArtifact[];
   smarans: SmaranArtifact[];
   mannans: MannanSynthesis[];
