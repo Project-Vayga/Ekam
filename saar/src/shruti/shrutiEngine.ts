@@ -726,7 +726,33 @@ function extractInteractionTranscript(
   if (textChunks.length > 0) {
     return textChunks.join('\n\n').trim();
   }
-  return (interaction.output_text || '').trim();
+  if (interaction.output_text && interaction.output_text.trim()) {
+    return interaction.output_text.trim();
+  }
+
+  // Deep fallback: walk outputs for any nested { text } or { transcript } fields
+  const deepTexts: string[] = [];
+  const walk = (node: unknown, depth = 0) => {
+    if (!node || depth > 6) return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+    if (typeof node === 'object') {
+      const obj = node as Record<string, unknown>;
+      if (typeof obj.transcript === 'string' && obj.transcript.trim()) {
+        deepTexts.push(obj.transcript.trim());
+      } else if (typeof obj.text === 'string' && obj.text.trim()) {
+        deepTexts.push(obj.text.trim());
+      }
+      for (const [k, v] of Object.entries(obj)) {
+        if (k === 'text' || k === 'transcript' || k === 'uri' || k === 'mime_type' || k === 'type') continue;
+        walk(v, depth + 1);
+      }
+    }
+  };
+  walk(outputs);
+  return deepTexts.join('\n\n').trim();
 }
 
 async function runGeminiInteractionsLongForm(
@@ -822,6 +848,8 @@ async function runGeminiInteractionsLongForm(
   let continuationToken: string | undefined = undefined;
   let resolvedModel = modelId;
   let round = 0;
+  let lastStatus = 'unknown';
+  let lastOutputCount = 0;
 
   while (round < MAX_CONTINUATION_ROUNDS) {
     round++;
@@ -900,6 +928,8 @@ async function runGeminiInteractionsLongForm(
       );
     }
 
+    lastStatus = interaction.status || 'unknown';
+    lastOutputCount = Array.isArray(interaction.outputs) ? interaction.outputs.length : 0;
     const piece = extractInteractionTranscript(interaction, effectiveDiarize);
     if (piece) {
       accumulatedParts.push(piece);
@@ -916,7 +946,7 @@ async function runGeminiInteractionsLongForm(
   const transcript = accumulatedParts.join('\n\n').trim();
   if (!transcript) {
     throw new Error(
-      `${modelId} returned an empty transcript (mime=${uploadedFile.mimeType}, rounds=${round}). Try re-recording or switching to Saaras/Dictate.`
+      `${modelId} returned an empty transcript (mime=${uploadedFile.mimeType}, status=${lastStatus}, outputs=${lastOutputCount}, rounds=${round}). Try re-recording or switching to Saaras/Dictate.`
     );
   }
 
@@ -1041,10 +1071,31 @@ async function runGoogleAudio(
   // Route ALL gemini-transcribe-* models AND any long/large audio (>12 MB or >10 min)
   // through Gemini Files API (resumable up to 2 GB) + Interactions API (background up to 8h).
   if (isDedicatedTranscribe || isLongOrLarge) {
-    const rawMime = (audioBlob.type || 'audio/mp4').split(';')[0].trim();
-    const mimeType = rawMime || 'audio/mp4';
+    let uploadBlob = audioBlob;
+    let rawMime = (audioBlob.type || 'audio/mp4').split(';')[0].trim() || 'audio/mp4';
+
+    // Browser MediaRecorder often emits fragmented audio/mp4 or audio/webm without proper duration/moov headers,
+    // which can cause gemini-transcribe-1 to return an empty transcript. For clips under 12 MB, normalize to clean 16 kHz WAV.
+    if (
+      isDedicatedTranscribe &&
+      !isLongOrLarge &&
+      (rawMime === 'audio/mp4' || rawMime === 'audio/webm' || rawMime === 'video/mp4')
+    ) {
+      try {
+        onProgress?.(`${modelId}: Normalizing browser recording to clean 16 kHz WAV...`);
+        const plan = await prepareAudioChunks(audioBlob, onProgress);
+        if (plan.isShortClip && plan.chunks[0]?.wavBlob) {
+          uploadBlob = plan.chunks[0].wavBlob;
+          rawMime = 'audio/wav';
+        }
+      } catch {
+        // Fall back to original audioBlob if browser decode fails
+      }
+    }
+
+    const mimeType = rawMime;
     const uploaded = await uploadToGeminiFilesApi(
-      audioBlob,
+      uploadBlob,
       audioTitle || 'saar-audio',
       mimeType,
       baseUrl,
