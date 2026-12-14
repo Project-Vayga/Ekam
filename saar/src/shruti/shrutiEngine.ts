@@ -1117,21 +1117,35 @@ async function runGoogleAudio(
         onProgress
       );
     } catch (err) {
-      // Never swallow user aborts or dedicated transcribe-model errors
+      // Never swallow user aborts
       if (
-        isDedicatedTranscribe ||
         signal?.aborted ||
         (err instanceof DOMException && err.name === 'AbortError')
       ) {
         throw err;
       }
-      // For general Gemini models, fall back gracefully to generateContent using the already-uploaded fileUri
-      onProgress?.(`${modelId}: Switching to file-backed generateContent...`);
+
+      const errMsg = err instanceof Error ? err.message : '';
+      const isEmptyTranscribeOutput =
+        isDedicatedTranscribe && errMsg.includes('returned an empty transcript');
+
+      if (isDedicatedTranscribe && !isEmptyTranscribeOutput) {
+        throw err;
+      }
+
+      // If gemini-transcribe-1 completed with outputs=0 (common on short/Hinglish/soft-gain browser clips),
+      // seamlessly fall back to gemini-2.5-flash using the already-uploaded fileUri (zero re-upload).
+      const fallbackModelId = isDedicatedTranscribe ? 'gemini-2.5-flash' : modelId;
+      onProgress?.(
+        isDedicatedTranscribe
+          ? `${modelId} returned 0 outputs — falling back to ${fallbackModelId}...`
+          : `${modelId}: Switching to file-backed generateContent...`
+      );
       return await runGoogleGenerateContentFallback(
         audioBlob,
         uploaded,
         baseUrl,
-        modelId,
+        fallbackModelId,
         apiKey,
         languageHint,
         diarize,
