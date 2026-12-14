@@ -1085,6 +1085,61 @@ let cachedWhisperPipeline:
   | ((audio: Float32Array, opts?: Record<string, unknown>) => Promise<{ text?: string }>)
   | null = null;
 
+/**
+ * Pre-downloads and caches the on-device Whisper weights (Base or Small) while on Wi-Fi
+ * so Airplane / Offline Mode can transcribe mid-flight with zero network access.
+ */
+export async function preloadOfflineWhisperModel(
+  modelSize: WhisperModelSize,
+  onProgress?: (msg: string) => void
+): Promise<string> {
+  const modelId = modelSize === 'small' ? 'Xenova/whisper-small' : 'Xenova/whisper-base';
+
+  const dynamicImport = new Function('m', 'return import(m)') as (
+    mod: string
+  ) => Promise<{
+    pipeline?: (
+      task: string,
+      model: string,
+      opts?: Record<string, unknown>
+    ) => Promise<(audio: Float32Array, opts?: Record<string, unknown>) => Promise<{ text?: string }>>;
+  }>;
+
+  let transformersMod;
+  try {
+    transformersMod = await dynamicImport('@huggingface/transformers');
+  } catch {
+    throw new Error(
+      'Offline Whisper runtime (@huggingface/transformers) is not bundled in this build.'
+    );
+  }
+
+  if (!transformersMod?.pipeline) {
+    throw new Error('Offline Whisper pipeline unavailable.');
+  }
+
+  if (!cachedWhisperPipeline || cachedWhisperModelId !== modelId) {
+    onProgress?.(`WHISPER (${modelSize.toUpperCase()}): Downloading & caching weights...`);
+    cachedWhisperPipeline = await transformersMod.pipeline(
+      'automatic-speech-recognition',
+      modelId,
+      {
+        dtype: 'q8',
+        progress_callback: (info: { status?: string; progress?: number }) => {
+          if (info?.status === 'progress' && typeof info.progress === 'number') {
+            onProgress?.(
+              `WHISPER (${modelSize.toUpperCase()}): Caching ${Math.round(info.progress)}%...`
+            );
+          }
+        }
+      }
+    );
+    cachedWhisperModelId = modelId;
+  }
+
+  return `Whisper ${modelSize === 'small' ? 'Small' : 'Base'} cached for offline Airplane Mode.`;
+}
+
 async function runOfflineWhisper(
   audioBlob: Blob,
   modelSize: WhisperModelSize,
