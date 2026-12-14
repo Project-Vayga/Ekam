@@ -683,15 +683,38 @@ function extractInteractionTranscript(
       continue;
     }
 
-    // 4. Plain text output item (Interactions API standard)
-    if (typeof out.text === 'string' && out.text.trim()) {
-      if (!out.type || out.type === 'text' || out.type === 'audio_transcription') {
-        textChunks.push(out.text.trim());
+    // 4. Nested content[] array (e.g. type: "message" with content: [{ type: "text", text: "..." }])
+    if (Array.isArray(out.content) && out.content.length > 0) {
+      for (const item of out.content) {
+        const ctxTx = item?.audio_transcription;
+        const spoken = (ctxTx?.text || item?.text || '').trim();
+        if (!spoken) continue;
+        if (diarize && ctxTx?.speaker_label) {
+          speakerSegments.push({
+            speakerId: normalizeSpeakerLabel(ctxTx.speaker_label),
+            text: spoken
+          });
+        } else {
+          textChunks.push(spoken);
+        }
       }
       continue;
     }
 
-    // 5. String content fallback
+    // 5. Plain text output item (Interactions API standard)
+    if (typeof out.text === 'string' && out.text.trim()) {
+      textChunks.push(out.text.trim());
+      continue;
+    }
+
+    // 6. Direct transcript field fallback
+    const directTx = (out as unknown as { transcript?: string }).transcript;
+    if (typeof directTx === 'string' && directTx.trim()) {
+      textChunks.push(directTx.trim());
+      continue;
+    }
+
+    // 7. String content fallback
     if (typeof out.content === 'string' && out.content.trim()) {
       textChunks.push(out.content.trim());
     }
@@ -892,7 +915,9 @@ async function runGeminiInteractionsLongForm(
 
   const transcript = accumulatedParts.join('\n\n').trim();
   if (!transcript) {
-    throw new Error(`${modelId} returned an empty transcript.`);
+    throw new Error(
+      `${modelId} returned an empty transcript (mime=${uploadedFile.mimeType}, rounds=${round}). Try re-recording or switching to Saaras/Dictate.`
+    );
   }
 
   const labelSuffix = effectiveDiarize ? ' · Samwad' : isDedicatedTranscribe ? ' · Smart' : '';
@@ -1016,7 +1041,8 @@ async function runGoogleAudio(
   // Route ALL gemini-transcribe-* models AND any long/large audio (>12 MB or >10 min)
   // through Gemini Files API (resumable up to 2 GB) + Interactions API (background up to 8h).
   if (isDedicatedTranscribe || isLongOrLarge) {
-    const mimeType = audioBlob.type || 'audio/mp4';
+    const rawMime = (audioBlob.type || 'audio/mp4').split(';')[0].trim();
+    const mimeType = rawMime || 'audio/mp4';
     const uploaded = await uploadToGeminiFilesApi(
       audioBlob,
       audioTitle || 'saar-audio',
