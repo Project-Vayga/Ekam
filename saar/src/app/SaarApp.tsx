@@ -814,8 +814,56 @@ export const SaarApp: React.FC = () => {
         local.purgedAudioIds || {}
       );
       const merged = mergeArchiveStates(cloud, local);
-      setVault(merged);
+      // Preserve any live in-memory dataUrlOrBlobUrl so Web/PWA offline recordings are never wiped on sync
+      setVault((prev) => {
+        const liveUrlMap = new Map(
+          prev.audios
+            .filter((a) => Boolean(a.dataUrlOrBlobUrl))
+            .map((a) => [a.id, a.dataUrlOrBlobUrl!])
+        );
+        return {
+          ...merged,
+          audios: merged.audios.map((a) =>
+            !a.dataUrlOrBlobUrl && liveUrlMap.has(a.id)
+              ? { ...a, dataUrlOrBlobUrl: liveUrlMap.get(a.id) }
+              : a
+          )
+        };
+      });
       await saveVaultState(merged, wsScopeId);
+
+      // Upload any offline-captured tapes that do not yet have a cloudFileId
+      const pendingUploads = merged.audios.filter(
+        (a) => a.sizeBytes > 0 && !a.cloudFileId && (a.storagePath || a.dataUrlOrBlobUrl)
+      );
+      if (pendingUploads.length > 0 && !isOfflineMode) {
+        void Promise.all(
+          pendingUploads.map(async (item) => {
+            try {
+              const url = await resolveAudioPlaybackUrl(item);
+              if (!url) return;
+              const blob = await (await fetch(url)).blob();
+              const uploaded = await uploadAudioToWorkspaceArchive(item.id, blob, item.title);
+              if (!uploaded?.fileId) return;
+              setVault((prev) => {
+                const updated = pruneVaultStateWithTombstones({
+                  ...prev,
+                  audios: prev.audios.map((a) =>
+                    a.id === item.id
+                      ? { ...a, cloudFileId: uploaded.fileId, cloudFileName: uploaded.fileName }
+                      : a
+                  )
+                });
+                saveVaultState(updated, wsScopeId).catch(() => {});
+                void saveWorkspaceArchiveToCloud(updated).catch(() => {});
+                return updated;
+              });
+            } catch {
+              // keep local copy if upload fails
+            }
+          })
+        );
+      }
       setSelectedAudioId((prev) =>
         prev && merged.audios.some((a) => a.id === prev) ? prev : merged.audios[0]?.id || ''
       );
@@ -1380,7 +1428,7 @@ export const SaarApp: React.FC = () => {
   }
 
   async function handleToggleListen(audio: AudioRecordItem) {
-    if (audio.sizeBytes === 0 || !audio.storagePath) {
+    if (audio.sizeBytes === 0 || (!audio.storagePath && !audio.dataUrlOrBlobUrl)) {
       setStatusNote('Raw audio purged to save Vault space — full text remains in Folio.');
       return;
     }
@@ -1388,6 +1436,7 @@ export const SaarApp: React.FC = () => {
       setShowPlayer(false);
       return;
     }
+    await unlockIosWebAudio().catch(() => {});
     const url = await resolveAudioPlaybackUrl(audio);
     if (!url) {
       setStatusNote('Audio file unavailable for playback.');
@@ -4113,8 +4162,13 @@ export const SaarApp: React.FC = () => {
                   <div style={{ marginBottom: 14 }}>
                     <audio
                       controls
+                      autoPlay
+                      playsInline
                       controlsList="nodownload"
                       src={playbackUrl}
+                      onError={() =>
+                        setStatusNote('Error: Browser could not decode this audio format for playback.')
+                      }
                       style={{ width: '100%' }}
                     />
                   </div>
