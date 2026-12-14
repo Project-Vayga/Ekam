@@ -66,6 +66,7 @@ import {
   SaarLanguageConfig,
   SaarVaultState,
   ShrutiArtifact,
+  SketchSourceItem,
   SmaranArtifact
 } from '../types/saar';
 import {
@@ -88,6 +89,7 @@ import {
 } from './SaarLogoMark';
 import { FolioReader, FolioRunItem, FolioSheet } from './FolioReader';
 import { KshanSyncSheet } from './KshanSyncSheet';
+import { SketchPadModal } from './SketchPadModal';
 import { useFormFactor } from './useFormFactor';
 import { YantraKeyringPanel } from '../components/YantraKeyringPanel';
 import { AuthUserProfile, ProfileAvatar } from '../components/ProfileAvatar';
@@ -427,6 +429,8 @@ export const SaarApp: React.FC = () => {
   const [selectedShrutiIds, setSelectedShrutiIds] = useState<string[]>([]);
   const [selectedSmaranIds, setSelectedSmaranIds] = useState<string[]>([]);
   const [selectedPdfIds, setSelectedPdfIds] = useState<string[]>([]);
+  const [selectedSketchIds, setSelectedSketchIds] = useState<string[]>([]);
+  const [isSketchModalOpen, setIsSketchModalOpen] = useState<boolean>(false);
   const [isBulkSelectingTapes, setIsBulkSelectingTapes] = useState<boolean>(false);
   const [selectedTapeIds, setSelectedTapeIds] = useState<string[]>([]);
   const [isManagingMannans, setIsManagingMannans] = useState<boolean>(false);
@@ -464,6 +468,7 @@ export const SaarApp: React.FC = () => {
     deleteTargetAudio: null as AudioRecordItem | null,
     isVaultModalOpen: false,
     isKshanSyncOpen: false,
+    isSketchModalOpen: false,
     isFolioExpanded: false,
     activeTab: 'vault' as ActiveTab,
     entryGate: 'app' as EntryGate
@@ -473,6 +478,7 @@ export const SaarApp: React.FC = () => {
     deleteTargetAudio,
     isVaultModalOpen,
     isKshanSyncOpen,
+    isSketchModalOpen,
     isFolioExpanded,
     activeTab,
     entryGate
@@ -492,6 +498,8 @@ export const SaarApp: React.FC = () => {
         setVaultModalReason('');
       } else if (s.isKshanSyncOpen) {
         setIsKshanSyncOpen(false);
+      } else if (s.isSketchModalOpen) {
+        setIsSketchModalOpen(false);
       } else if (s.isFolioExpanded) {
         setIsFolioExpanded(false);
       } else if (s.entryGate === 'app' && s.activeTab !== 'vault') {
@@ -1104,6 +1112,38 @@ export const SaarApp: React.FC = () => {
     await persist(next, 'DELETED DOCUMENT FROM WORKSPACE.');
   }
 
+  async function handleSaveManthanSketch(sketch: {
+    title: string;
+    caption: string;
+    dataUrl: string;
+  }) {
+    setIsSketchModalOpen(false);
+    const item: SketchSourceItem = {
+      id: `skt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      title: sketch.title,
+      caption: sketch.caption || undefined,
+      dataUrl: sketch.dataUrl,
+      createdAtIso: new Date().toISOString()
+    };
+    const next: SaarVaultState = {
+      ...vault,
+      sketches: [item, ...(vault.sketches || [])]
+    };
+    setSelectedSketchIds((prev) => [item.id, ...prev]);
+    await persist(next, `SAVED SKETCH "${item.title}" TO MANTHAN.`);
+  }
+
+  async function handleDeleteSketch(sketchId: string) {
+    const nowIso = new Date().toISOString();
+    const next: SaarVaultState = {
+      ...vault,
+      sketches: (vault.sketches || []).filter((sk) => sk.id !== sketchId),
+      deletedIds: { ...(vault.deletedIds || {}), [sketchId]: nowIso }
+    };
+    setSelectedSketchIds((prev) => prev.filter((id) => id !== sketchId));
+    await persist(next, 'DELETED SKETCH FROM WORKSPACE.');
+  }
+
   async function handleDeleteMannan(mannanId: string) {
     setOpenMenuId(null);
     const nowIso = new Date().toISOString();
@@ -1182,11 +1222,12 @@ export const SaarApp: React.FC = () => {
     const shrCount = selectedShrutiIds.length;
     const smrCount = selectedSmaranIds.length;
     const pdfCount = selectedPdfIds.length;
-    const total = shrCount + smrCount + pdfCount;
+    const sktCount = selectedSketchIds.length;
+    const total = shrCount + smrCount + pdfCount + sktCount;
     if (total === 0) return;
     if (
       !window.confirm(
-        `Delete ${total} selected item(s) (${shrCount} Shruti, ${smrCount} Smaran, ${pdfCount} PDF) permanently from this workspace?`
+        `Delete ${total} selected item(s) (${shrCount} Shruti, ${smrCount} Smaran, ${pdfCount} PDF, ${sktCount} Sketch) permanently from this workspace?`
       )
     ) {
       return;
@@ -1196,22 +1237,26 @@ export const SaarApp: React.FC = () => {
     const shrSet = new Set(selectedShrutiIds);
     const smrSet = new Set(selectedSmaranIds);
     const pdfSet = new Set(selectedPdfIds);
+    const sktSet = new Set(selectedSketchIds);
     const nextDeletedIds: Record<string, string> = { ...(vault.deletedIds || {}) };
     for (const id of shrSet) nextDeletedIds[id] = nowIso;
     for (const id of smrSet) nextDeletedIds[id] = nowIso;
     for (const id of pdfSet) nextDeletedIds[id] = nowIso;
+    for (const id of sktSet) nextDeletedIds[id] = nowIso;
 
     const next: SaarVaultState = {
       ...vault,
       shrutis: vault.shrutis.filter((s) => !shrSet.has(s.id)),
       smarans: vault.smarans.filter((s) => !smrSet.has(s.id)),
       pdfs: vault.pdfs.filter((p) => !pdfSet.has(p.id)),
+      sketches: (vault.sketches || []).filter((sk) => !sktSet.has(sk.id)),
       deletedIds: nextDeletedIds
     };
 
     setSelectedShrutiIds([]);
     setSelectedSmaranIds([]);
     setSelectedPdfIds([]);
+    setSelectedSketchIds([]);
     await persist(next, `DELETED ${total} SELECTED MANTHAN SOURCE(S) FROM WORKSPACE.`);
   }
 
@@ -1868,9 +1913,10 @@ export const SaarApp: React.FC = () => {
       .map((s) => ({ ...s, transcript: resolveShrutiTranscript(s) }));
     const chosenSmarans = vault.smarans.filter((s) => selectedSmaranIds.includes(s.id));
     const chosenPdfs = vault.pdfs.filter((p) => selectedPdfIds.includes(p.id));
+    const chosenSketches = (vault.sketches || []).filter((sk) => selectedSketchIds.includes(sk.id));
 
-    if (chosenShrutis.length + chosenSmarans.length + chosenPdfs.length === 0) {
-      setStatusNote('Error: Select at least one Shruti, Smaran, or Document to churn.');
+    if (chosenShrutis.length + chosenSmarans.length + chosenPdfs.length + chosenSketches.length === 0) {
+      setStatusNote('Error: Select at least one Shruti, Smaran, Document, or Sketch to churn.');
       return;
     }
 
@@ -1906,6 +1952,13 @@ export const SaarApp: React.FC = () => {
       chosenShrutis.forEach((s) => parts.push(`=== SHRUTI (${s.engineUsed}) ===\n${s.transcript}`));
       chosenSmarans.forEach((s) => parts.push(`=== SMARAN (${s.title}) ===\n${s.summary}`));
       chosenPdfs.forEach((p) => parts.push(`=== DOCUMENT (${p.fileName}) ===\n${p.extractedText}`));
+      chosenSketches.forEach((sk) =>
+        parts.push(
+          `=== SKETCH DIAGRAM (${sk.title}) ===\n${
+            sk.caption || '(Hand-drawn visual sketch attached by user for this synthesis.)'
+          }`
+        )
+      );
 
       const manthanRes = await runSaarGenerateWithMeta(
         mnModel.id,
@@ -1960,6 +2013,14 @@ export const SaarApp: React.FC = () => {
         sourceAudioIds,
         sourceSmaranIds,
         sourcePdfIds,
+        sourceSketchIds: Array.from(
+          new Set([
+            ...(mixMode === 'existing' && existing && Array.isArray(existing.sourceSketchIds)
+              ? existing.sourceSketchIds
+              : []),
+            ...chosenSketches.map((sk) => sk.id)
+          ])
+        ),
         requestedModelId: manthanRes.meta.requestedModelId,
         resolvedModel: manthanRes.meta.resolvedModel,
         isOpenRouter: manthanRes.meta.isOpenRouter,
@@ -2526,7 +2587,7 @@ export const SaarApp: React.FC = () => {
   ) {
     if (openMenuId !== menuKey) return null;
     return (
-      <div className="saar-menu" onClick={(e) => e.stopPropagation()}>
+      <div className="saar-menu" style={{ left: 0, right: 'auto', maxWidth: 'calc(100vw - 48px)' }} onClick={(e) => e.stopPropagation()}>
         {recipientTargetLanguages.length === 0 ? (
           <div style={{ padding: '8px 10px', fontSize: 13, color: 'var(--ink-muted)' }}>
             Enable languages in Keys → Languages.
@@ -2558,7 +2619,7 @@ export const SaarApp: React.FC = () => {
     if (openMenuId !== menuKey) return null;
     const exportMeta: ExportArtifactMeta = { modelDisplayLabel, stage };
     return (
-      <div className="saar-menu" onClick={(e) => e.stopPropagation()}>
+      <div className="saar-menu" style={{ left: 0, right: 'auto', maxWidth: 'calc(100vw - 48px)' }} onClick={(e) => e.stopPropagation()}>
         <button className="saar-menu-item" onClick={() => handleFormattedExport(title, content, 'txt', exportMeta)}>
           <span>Plain Text</span>
           <small>.TXT</small>
@@ -2791,7 +2852,7 @@ export const SaarApp: React.FC = () => {
                   ⋯
                 </button>
                 {openMenuId === moreKey && (
-                  <div className="saar-menu" onClick={(e) => e.stopPropagation()}>
+                  <div className="saar-menu" style={{ left: 0, right: 'auto', maxWidth: 'calc(100vw - 48px)' }} onClick={(e) => e.stopPropagation()}>
                     <button
                       className="saar-menu-item"
                       onClick={() => handleRunSmaranFromShruti(sh, activeAudio)}
@@ -2966,7 +3027,7 @@ export const SaarApp: React.FC = () => {
               ⋯
             </button>
             {openMenuId === moreKey && (
-              <div className="saar-menu" onClick={(e) => e.stopPropagation()}>
+              <div className="saar-menu" style={{ left: 0, right: 'auto', maxWidth: 'calc(100vw - 48px)' }} onClick={(e) => e.stopPropagation()}>
                 <button className="saar-menu-item" onClick={() => handleRenameSmaran(sm)}>
                   <span>Rename</span>
                 </button>
@@ -3083,7 +3144,7 @@ export const SaarApp: React.FC = () => {
               ⋯
             </button>
             {openMenuId === moreKey && (
-              <div className="saar-menu" onClick={(e) => e.stopPropagation()}>
+              <div className="saar-menu" style={{ left: 0, right: 'auto', maxWidth: 'calc(100vw - 48px)' }} onClick={(e) => e.stopPropagation()}>
                 <button className="saar-menu-item" onClick={() => handleRenameMannan(m)}>
                   <span>Rename</span>
                 </button>
@@ -3796,7 +3857,7 @@ export const SaarApp: React.FC = () => {
                 <span>MANTHAN CHURN · {manthanProviderLabel}</span>
                 <span>
                   {selectedShrutiIds.length} SHR · {selectedSmaranIds.length} SMR ·{' '}
-                  {selectedPdfIds.length} PDF
+                  {selectedPdfIds.length} PDF · {selectedSketchIds.length} SKT
                 </span>
               </div>
               <div className={`saar-aperture-stream ${isError ? 'error' : ''}`}>
@@ -3870,16 +3931,26 @@ export const SaarApp: React.FC = () => {
                   />
                 </label>
                 <button
-                  className={isMixing ? 'saar-btn saar-btn-danger' : 'saar-btn saar-btn-terracotta'}
-                  onClick={isMixing ? handleAbortManthan : runManthanMix}
+                  type="button"
+                  className="saar-btn"
+                  onClick={() => setIsSketchModalOpen(true)}
+                  title="Draw a sketch with Apple Pencil, touch, or mouse to include in Manthan"
                 >
-                  {isMixing
-                    ? '■ Stop'
-                    : mixMode === 'existing'
-                    ? 'Merge Mannan'
-                    : 'Churn Mannan'}
+                  + Sketch
                 </button>
               </div>
+
+              <button
+                className={isMixing ? 'saar-btn saar-btn-danger' : 'saar-btn saar-btn-terracotta'}
+                style={{ width: '100%', marginTop: 4 }}
+                onClick={isMixing ? handleAbortManthan : runManthanMix}
+              >
+                {isMixing
+                  ? '■ Stop'
+                  : mixMode === 'existing'
+                  ? 'Merge Mannan'
+                  : 'Churn Mannan'}
+              </button>
             </div>
 
             {mixMode === 'existing' && vault.mannans.length > 0 && (
@@ -4008,6 +4079,75 @@ export const SaarApp: React.FC = () => {
                         {s.title}
                       </span>
                     </label>
+                  ))
+                )}
+              </div>
+
+              <div className="saar-source-col">
+                <div className="saar-deck-heading">Sketches ({(vault.sketches || []).length})</div>
+                {(vault.sketches || []).length === 0 ? (
+                  <p style={{ fontSize: 13, color: 'var(--ink-muted)', margin: 0 }}>
+                    Tap + Sketch above to draw a diagram.
+                  </p>
+                ) : (
+                  (vault.sketches || []).map((sk: SketchSourceItem) => (
+                    <div key={sk.id} className="saar-check-row" style={{ alignItems: 'center' }}>
+                      <label
+                        style={{
+                          cursor: 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          minWidth: 0,
+                          flex: 1
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={selectedSketchIds.includes(sk.id)}
+                          onChange={(e) =>
+                            setSelectedSketchIds((prev) =>
+                              e.target.checked
+                                ? [...prev, sk.id]
+                                : prev.filter((x) => x !== sk.id)
+                            )
+                          }
+                        />
+                        <img
+                          src={sk.dataUrl}
+                          alt={sk.title}
+                          style={{
+                            width: 44,
+                            height: 26,
+                            objectFit: 'cover',
+                            borderRadius: 4,
+                            border: '1px solid var(--paper-border)',
+                            flexShrink: 0
+                          }}
+                        />
+                        <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+                          {sk.title}
+                          {sk.caption ? (
+                            <small
+                              style={{
+                                display: 'block',
+                                fontSize: 11,
+                                color: 'var(--ink-muted)'
+                              }}
+                            >
+                              {sk.caption}
+                            </small>
+                          ) : null}
+                        </span>
+                      </label>
+                      <button
+                        className="saar-btn saar-btn-sm saar-btn-ghost"
+                        style={{ flexShrink: 0 }}
+                        onClick={() => void handleDeleteSketch(sk.id)}
+                      >
+                        ✕
+                      </button>
+                    </div>
                   ))
                 )}
               </div>
@@ -4640,6 +4780,12 @@ export const SaarApp: React.FC = () => {
           setIsVaultModalOpen(false);
           setVaultModalReason('');
         }}
+      />
+
+      <SketchPadModal
+        isOpen={isSketchModalOpen}
+        onClose={() => setIsSketchModalOpen(false)}
+        onSave={(sk) => void handleSaveManthanSketch(sk)}
       />
 
       <KshanSyncSheet
