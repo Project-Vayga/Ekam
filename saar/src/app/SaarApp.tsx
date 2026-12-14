@@ -54,9 +54,10 @@ import {
 } from '../ingest/voiceRecorder';
 import { KshanManifest, probeKshanDevice } from '../kshan/kshanProtocol';
 import { MockKshanaClipSource } from '../kshana/mockClips';
-import { DiarizedShrutiArtifact, runShruti, WhisperModelSize } from '../shruti/shrutiEngine';
+import { DiarizedShrutiArtifact, preloadOfflineWhisperModel, runShruti, WhisperModelSize } from '../shruti/shrutiEngine';
 import { applySpeakerMap, extractSpeakersFromTranscript } from '../shruti/speakerUtils';
 import {
+  ArtifactPolishedEntry,
   ArtifactTranslationEntry,
   AudioRecordItem,
   LanguageGroup,
@@ -444,6 +445,23 @@ export const SaarApp: React.FC = () => {
   const [lastResolvedLcdLabel, setLastResolvedLcdLabel] = useState<string>('');
   const [lastManthanLcdLabel, setLastManthanLcdLabel] = useState<string>('');
 
+  // Offline / Airplane Mode state
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine !== false : true
+  );
+  const [manualOfflineMode, setManualOfflineMode] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('saar_airplane_mode_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [offlineQueuedCount, setOfflineQueuedCount] = useState<number>(0);
+  const [whisperCacheStatus, setWhisperCacheStatus] = useState<string>('');
+  const [isCachingWhisper, setIsCachingWhisper] = useState<boolean>(false);
+  const isOfflineMode = !isOnline || manualOfflineMode;
+  const prevOfflineRef = useRef<boolean>(isOfflineMode);
+
   // Bounded Brainstorming Chat state (Manthan / Mannan)
   const [chatTurns, setChatTurns] = useState<BrainstormTurn[]>([]);
   const [chatInput, setChatInput] = useState<string>('');
@@ -680,6 +698,73 @@ export const SaarApp: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => {
+      setIsOnline(false);
+      setStatusNote('OFFLINE / AIRPLANE MODE — Recording & reading work locally; sync queued.');
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  useEffect(() => {
+    const wasOffline = prevOfflineRef.current;
+    prevOfflineRef.current = isOfflineMode;
+    if (wasOffline && !isOfflineMode) {
+      const queued = offlineQueuedCount;
+      setOfflineQueuedCount(0);
+      setStatusNote(
+        queued > 0
+          ? `BACK ONLINE — Syncing ${queued} offline tape(s) to Workspace Archive...`
+          : 'BACK ONLINE — Syncing Workspace Archive...'
+      );
+      void syncWorkspaceArchive();
+    }
+  }, [isOfflineMode]);
+
+  function toggleAirplaneMode() {
+    setManualOfflineMode((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('saar_airplane_mode_v1', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      if (next) {
+        setStatusNote('AIRPLANE MODE ON — Captures & Folio reads stay local; cloud sync paused.');
+      }
+      return next;
+    });
+  }
+
+  async function handlePreloadOfflineWhisper(size: WhisperModelSize) {
+    if (isCachingWhisper) return;
+    if (isOfflineMode) {
+      setStatusNote('Error: Connect to Wi-Fi / disable Airplane Mode to download Whisper weights.');
+      return;
+    }
+    setIsCachingWhisper(true);
+    try {
+      const msg = await preloadOfflineWhisperModel(size, (progress) => {
+        setWhisperCacheStatus(progress);
+        setStatusNote(progress);
+      });
+      setWhisperCacheStatus(msg);
+      setStatusNote(msg.toUpperCase());
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Whisper pre-cache failed';
+      setWhisperCacheStatus(`Error: ${errMsg}`);
+      setStatusNote(`Error: ${errMsg}`);
+    } finally {
+      setIsCachingWhisper(false);
+    }
+  }
+
+  useEffect(() => {
     evaluateVaultStorageRag(vault, vaultCapMb).then(setVaultRag);
   }, [vault, vaultCapMb]);
 
@@ -878,6 +963,9 @@ export const SaarApp: React.FC = () => {
         }
       }
 
+      if (isOfflineMode) {
+        setOfflineQueuedCount((c) => c + 1);
+      }
       const next: SaarVaultState = { ...vault, audios: [item, ...vault.audios] };
       setSelectedAudioId(item.id);
       await persist(
@@ -968,7 +1056,9 @@ export const SaarApp: React.FC = () => {
       const pruned = pruneVaultStateWithTombstones(next);
       setVault(pruned);
       await saveVaultState(pruned, wsScopeId);
-      await saveWorkspaceArchiveToCloud(pruned).catch(() => {});
+      if (!isOfflineMode) {
+        await saveWorkspaceArchiveToCloud(pruned).catch(() => {});
+      }
       if (note) setStatusNote(note);
     } catch (err) {
       setStatusNote(`Error: ${err instanceof Error ? err.message : 'Save failed'}`);
@@ -1646,9 +1736,16 @@ export const SaarApp: React.FC = () => {
         });
       })
       .catch(() => {});
+    if (isOfflineMode) {
+      setOfflineQueuedCount((c) => c + 1);
+    }
     setSelectedAudioId(item.id);
     setActiveTab('vault');
-    setStatusNote(`IMPORTED "${item.title}" [${detectLabel}] — Voice verified.`);
+    setStatusNote(
+      isOfflineMode
+        ? `IMPORTED "${item.title}" [${detectLabel}] — Queued locally (Airplane Mode).`
+        : `IMPORTED "${item.title}" [${detectLabel}] — Voice verified.`
+    );
     return true;
   }
 
@@ -2361,6 +2458,99 @@ export const SaarApp: React.FC = () => {
     }
   }
 
+  async function handleRemovePolishedShruti(shrutiId: string) {
+    const nextShrutis = vault.shrutis.map((s) =>
+      s.id === shrutiId ? { ...s, polished: undefined } : s
+    );
+    setActiveLangViewByArtifact((prev) => ({ ...prev, [shrutiId]: 'original' }));
+    await persist({ ...vault, shrutis: nextShrutis }, 'REMOVED POLISHED VIEW.');
+  }
+
+  async function handlePolishShruti(shruti: ShrutiArtifact, sourceText: string) {
+    setOpenMenuId(null);
+    if (isProcessing) return;
+    if (isOfflineMode) {
+      setStatusNote('AIRPLANE MODE: Polish requires an online LLM. Saved locally until reconnect.');
+      return;
+    }
+    if (!yantraRegistry.isVaultUnlocked()) {
+      openKeyVaultUnlockPrompt('Unlock your Ecosystem Key Vault to run Rambler-style Polish.');
+      return;
+    }
+
+    const polishModelId =
+      (activeSmaranModelId && yantraRegistry.isModelRunnable(activeSmaranModelId).ok
+        ? activeSmaranModelId
+        : '') ||
+      (activeMannanModelId && yantraRegistry.isModelRunnable(activeMannanModelId).ok
+        ? activeMannanModelId
+        : '');
+
+    const polishModel = polishModelId ? yantraRegistry.getModel(polishModelId) : undefined;
+    if (!polishModel) {
+      setStatusNote('Error: No keyed LLM model available for Polish. Open Keys first.');
+      return;
+    }
+
+    const controller = new AbortController();
+    processAbortRef.current = controller;
+    setIsProcessing(true);
+    try {
+      setStatusNote(`POLISHING (RAMBLER MODE) via ${polishModel.label}...`);
+      const ramblerSystemPrompt = [
+        'You are Saar Rambler Polish — an intent-first voice-to-prose editor.',
+        'Transform the raw spoken transcript into clean, send-ready prose while preserving the speaker\'s natural voice, tone, and meaning.',
+        '1. Discard filler words, hesitations, false starts, abandoned half-sentences, and repetitive tangents.',
+        '2. Execute any inline spoken edit commands instead of transcribing them literally (for example: "actually make that Tuesday", "change 4 PM to 5 PM", "turn this into a crisp email", "make it 3 bullet points", "scratch that last part").',
+        '3. Output ONLY the polished, ready-to-paste text with zero preamble, labels, or commentary.'
+      ].join(' ');
+
+      const res = await runSaarGenerateWithMeta(
+        polishModel.id,
+        ramblerSystemPrompt,
+        sourceText,
+        controller.signal,
+        (meta: ModelExecutionMeta) => {
+          if (meta.displayLabel) setLastResolvedLcdLabel(meta.displayLabel);
+        }
+      );
+      if (controller.signal.aborted) return;
+
+      const displayLabel = res.meta.displayLabel || polishModel.id;
+      setLastResolvedLcdLabel(displayLabel);
+      const viaSuffix = res.meta.isOpenRouter ? ` via ${displayLabel}` : '';
+
+      const polishedEntry: ArtifactPolishedEntry = {
+        text: res.text.trim(),
+        requestedModelId: res.meta.requestedModelId,
+        resolvedModel: res.meta.resolvedModel,
+        isOpenRouter: res.meta.isOpenRouter,
+        modelDisplayLabel: displayLabel,
+        createdAtIso: new Date().toISOString()
+      };
+
+      const nextShrutis = vault.shrutis.map((s) =>
+        s.id === shruti.id ? { ...s, polished: polishedEntry } : s
+      );
+      setActiveLangViewByArtifact((prev) => ({ ...prev, [shruti.id]: 'polished' }));
+      await persist(
+        { ...vault, shrutis: nextShrutis },
+        `POLISHED SHRUTI (RAMBLER MODE)${viaSuffix}.`
+      );
+    } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted) {
+        setStatusNote('POLISH STOPPED BY USER.');
+      } else {
+        setStatusNote(`Error: ${err instanceof Error ? err.message : 'Polish failed'}`);
+      }
+    } finally {
+      if (processAbortRef.current === controller) {
+        processAbortRef.current = null;
+      }
+      setIsProcessing(false);
+    }
+  }
+
   async function handleTranslateLinkedArtifact(
     stage: 'shruti' | 'smaran',
     artifactId: string,
@@ -2671,15 +2861,29 @@ export const SaarApp: React.FC = () => {
         const linkedMap = sh.translations || {};
         const linkedEntries = Object.values(linkedMap);
         const activeViewKey = activeLangViewByArtifact[sh.id] || 'original';
-        const activeTranslation = activeViewKey !== 'original' ? linkedMap[activeViewKey] : undefined;
-        const displayedText = activeTranslation ? activeTranslation.text : originalText;
-        const displayedModelBadge = activeTranslation
+        const isPolishedView = activeViewKey === 'polished' && Boolean(sh.polished?.text);
+        const activeTranslation =
+          activeViewKey !== 'original' && activeViewKey !== 'polished'
+            ? linkedMap[activeViewKey]
+            : undefined;
+        const displayedText = isPolishedView
+          ? sh.polished!.text
+          : activeTranslation
+          ? activeTranslation.text
+          : originalText;
+        const displayedModelBadge = isPolishedView
+          ? sh.polished!.modelDisplayLabel
+          : activeTranslation
           ? activeTranslation.modelDisplayLabel
           : sh.modelDisplayLabel;
-        const displayedIsOr = activeTranslation
+        const displayedIsOr = isPolishedView
+          ? Boolean(sh.polished!.isOpenRouter)
+          : activeTranslation
           ? Boolean(activeTranslation.isOpenRouter)
           : Boolean(sh.isOpenRouter);
-        const exportBaseTitle = activeTranslation
+        const exportBaseTitle = isPolishedView
+          ? `Shruti_${activeAudio.title}_Polished`
+          : activeTranslation
           ? `Shruti_${activeAudio.title}_${activeTranslation.label}`
           : `Shruti_${sh.engineUsed}_${activeAudio.title}`;
 
@@ -2693,7 +2897,7 @@ export const SaarApp: React.FC = () => {
           modelBadge: displayedModelBadge,
           isOpenRouter: displayedIsOr,
           subBar:
-            linkedEntries.length > 0 ? (
+            linkedEntries.length > 0 || Boolean(sh.polished) ? (
               <div
                 style={{
                   display: 'flex',
@@ -2704,7 +2908,7 @@ export const SaarApp: React.FC = () => {
                   borderBottom: '1px solid var(--paper-border)',
                   marginBottom: 8
                 }}
-                aria-label="Linked script translations"
+                aria-label="Linked script views"
               >
                 <span
                   style={{
@@ -2714,17 +2918,40 @@ export const SaarApp: React.FC = () => {
                     letterSpacing: '0.06em'
                   }}
                 >
-                  SCRIPT:
+                  VIEW:
                 </span>
                 <button
                   type="button"
-                  className={`saar-tag ${!activeTranslation ? 'is-active' : ''}`}
+                  className={`saar-tag ${!isPolishedView && !activeTranslation ? 'is-active' : ''}`}
                   onClick={() =>
                     setActiveLangViewByArtifact((prev) => ({ ...prev, [sh.id]: 'original' }))
                   }
                 >
                   Original
                 </button>
+                {sh.polished && (
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                    <button
+                      type="button"
+                      className={`saar-tag ${isPolishedView ? 'is-active' : ''}`}
+                      onClick={() =>
+                        setActiveLangViewByArtifact((prev) => ({ ...prev, [sh.id]: 'polished' }))
+                      }
+                      title="Rambler-style polished prose linked to original Shruti"
+                    >
+                      Polished
+                    </button>
+                    <button
+                      type="button"
+                      className="saar-btn saar-btn-sm saar-btn-ghost"
+                      style={{ padding: '0 4px', fontSize: 11, minHeight: 'auto' }}
+                      onClick={() => void handleRemovePolishedShruti(sh.id)}
+                      title="Remove polished view"
+                    >
+                      ×
+                    </button>
+                  </span>
+                )}
                 {linkedEntries.map((tr) => (
                   <span
                     key={tr.langCode}
@@ -2761,7 +2988,7 @@ export const SaarApp: React.FC = () => {
               </div>
             ) : undefined,
           speakerRoster:
-            !activeTranslation && speakers.length > 0 ? (
+            !isPolishedView && !activeTranslation && speakers.length > 0 ? (
               <div className="saar-speaker-bar" aria-label="Samwad Speakers">
                 <span className="saar-speaker-label">Speakers:</span>
                 {speakers.map((sp) => {
@@ -2787,12 +3014,24 @@ export const SaarApp: React.FC = () => {
                 className="saar-btn saar-btn-sm"
                 onClick={() =>
                   handleCopyText(
-                    activeTranslation ? `Shruti (${activeTranslation.label})` : 'Shruti',
+                    isPolishedView
+                      ? 'Shruti (Polished)'
+                      : activeTranslation
+                      ? `Shruti (${activeTranslation.label})`
+                      : 'Shruti',
                     displayedText
                   )
                 }
               >
                 Copy
+              </button>
+              <button
+                className="saar-btn saar-btn-sm"
+                disabled={isProcessing}
+                onClick={() => void handlePolishShruti(sh, originalText)}
+                title="Rambler-style intent-first polish (strips tangents & executes inline voice edit commands)"
+              >
+                Polish
               </button>
               <button
                 className="saar-btn saar-btn-sm"
@@ -3177,6 +3416,20 @@ export const SaarApp: React.FC = () => {
         <div className="saar-topbar-right">
           <button
             type="button"
+            className={`saar-link-pill ${isOfflineMode ? 'is-simulated' : 'is-connected'}`}
+            onClick={toggleAirplaneMode}
+            title={
+              isOfflineMode
+                ? 'Airplane / Offline Mode active — tap to reconnect and sync'
+                : 'Online — tap to switch into Airplane / Offline Mode'
+            }
+          >
+            <i />
+            <span>{isOfflineMode ? '✈ AIRPLANE' : 'ONLINE'}</span>
+          </button>
+
+          <button
+            type="button"
             className={`saar-link-pill is-${kshanLinkState}`}
             onClick={() => {
               setPushedManifest(null);
@@ -3237,6 +3490,41 @@ export const SaarApp: React.FC = () => {
           </div>
         </div>
       </header>
+
+      {isOfflineMode && (
+        <div
+          style={{
+            padding: '9px 14px',
+            margin: '8px 0 10px',
+            borderRadius: 8,
+            background: 'rgba(92, 64, 51, 0.1)',
+            border: '1px solid var(--wood)',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 10,
+            flexWrap: 'wrap',
+            fontSize: 13.5
+          }}
+        >
+          <span>
+            <strong>✈ Airplane / Offline Mode</strong> — Recording, local playback, and reading
+            Folios work offline.
+            {offlineQueuedCount > 0
+              ? ` ${offlineQueuedCount} new tape(s) queued to auto-sync when back online.`
+              : ' Cloud sync will resume automatically when online.'}
+          </span>
+          {manualOfflineMode && (
+            <button
+              type="button"
+              className="saar-btn saar-btn-sm"
+              onClick={toggleAirplaneMode}
+            >
+              Go Online &amp; Sync
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Non-Blocking Key Vault Banner (opens in-app modal instead of unmounting Saar) */}
       {!isVaultUnlocked && activeTab !== 'settings' && (
@@ -4647,6 +4935,75 @@ export const SaarApp: React.FC = () => {
               >
                 + Add
               </button>
+            </div>
+          </div>
+
+          <div
+            style={{
+              marginBottom: 20,
+              padding: 16,
+              borderRadius: 10,
+              background: 'var(--chassis-bg)',
+              border: '1px solid var(--deck-border)',
+              display: 'grid',
+              gap: 10
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 8,
+                flexWrap: 'wrap'
+              }}
+            >
+              <div>
+                <h3 style={{ margin: 0, fontFamily: 'var(--font-serif)', fontSize: 20 }}>
+                  Offline &amp; Airplane Mode
+                </h3>
+                <p style={{ margin: '2px 0 0', fontSize: 13.5, color: 'var(--ink-muted)' }}>
+                  Record and read Folios mid-flight with zero network errors; new tapes auto-sync
+                  when you reconnect. Pre-cache Whisper on Wi-Fi for offline transcription.
+                </p>
+              </div>
+              <button
+                type="button"
+                className={`saar-btn saar-btn-sm ${isOfflineMode ? 'saar-btn-terracotta' : ''}`}
+                onClick={toggleAirplaneMode}
+              >
+                {isOfflineMode ? '✈ Airplane Mode: ON' : '✈ Enable Airplane Mode'}
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <button
+                type="button"
+                className="saar-btn saar-btn-sm"
+                disabled={isCachingWhisper || isOfflineMode}
+                onClick={() => void handlePreloadOfflineWhisper('base')}
+              >
+                {isCachingWhisper ? 'Caching...' : 'Download Whisper Base (~75 MB)'}
+              </button>
+              <button
+                type="button"
+                className="saar-btn saar-btn-sm"
+                disabled={isCachingWhisper || isOfflineMode}
+                onClick={() => void handlePreloadOfflineWhisper('small')}
+              >
+                {isCachingWhisper ? 'Caching...' : 'Download Whisper Small (~240 MB)'}
+              </button>
+              {whisperCacheStatus && (
+                <span
+                  style={{
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: 10.5,
+                    color: 'var(--ink-muted)'
+                  }}
+                >
+                  {whisperCacheStatus}
+                </span>
+              )}
             </div>
           </div>
 
