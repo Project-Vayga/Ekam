@@ -240,13 +240,99 @@ export async function saveVaultState(
   });
 }
 
+
+// --- Web/PWA IndexedDB Audio Blob Store (so offline recordings survive sync & reload) ---
+const IDB_NAME = 'saar_audio_blobs_v1';
+const IDB_STORE = 'blobs';
+const idbObjectUrlCache = new Map<string, string>();
+
+function openAudioIdb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbPutAudioBase64(key: string, base64Data: string): Promise<boolean> {
+  const db = await openAudioIdb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put(base64Data, key);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+async function idbGetAudioBase64(key: string): Promise<string | null> {
+  const db = await openAudioIdb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(key);
+      req.onsuccess = () => resolve(typeof req.result === 'string' ? req.result : null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbDeleteAudio(key: string): Promise<void> {
+  const cachedUrl = idbObjectUrlCache.get(key);
+  if (cachedUrl) {
+    URL.revokeObjectURL(cachedUrl);
+    idbObjectUrlCache.delete(key);
+  }
+  const db = await openAudioIdb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function base64ToAudioBlob(base64: string, mimeType: string): Blob {
+  const bin = atob(base64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mimeType || 'audio/mp4' });
+}
+
 export async function saveAudioFileToDisk(
   audioId: string,
   fileName: string,
   base64Data: string
 ): Promise<string | undefined> {
   if (!Capacitor.isNativePlatform()) {
-    return undefined;
+    const idbKey = `idb:${audioId}`;
+    const ok = await idbPutAudioBase64(idbKey, base64Data);
+    return ok ? idbKey : undefined;
   }
   const safeExt = (fileName.split('.').pop() || 'bin').replace(/[^a-zA-Z0-9]/g, '').slice(0, 6);
   const path = `${AUDIO_DIR}/${audioId}.${safeExt}`;
@@ -262,6 +348,12 @@ export async function saveAudioFileToDisk(
 export async function readAudioAsBase64(
   audio: AudioRecordItem
 ): Promise<{ base64: string; mimeType: string } | null> {
+  if (audio.storagePath?.startsWith('idb:')) {
+    const b64 = await idbGetAudioBase64(audio.storagePath);
+    if (b64) {
+      return { base64: b64, mimeType: audio.mimeType || 'audio/mp4' };
+    }
+  }
   if (audio.storagePath && Capacitor.isNativePlatform()) {
     try {
       const res = await Filesystem.readFile({
@@ -311,6 +403,17 @@ export async function resolveAudioPlaybackUrl(audio: AudioRecordItem): Promise<s
   if (audio.dataUrlOrBlobUrl) {
     return audio.dataUrlOrBlobUrl;
   }
+  if (audio.storagePath?.startsWith('idb:')) {
+    const cached = idbObjectUrlCache.get(audio.storagePath);
+    if (cached) return cached;
+    const b64 = await idbGetAudioBase64(audio.storagePath);
+    if (b64) {
+      const blob = base64ToAudioBlob(b64, audio.mimeType || 'audio/mp4');
+      const objUrl = URL.createObjectURL(blob);
+      idbObjectUrlCache.set(audio.storagePath, objUrl);
+      return objUrl;
+    }
+  }
   if (audio.storagePath && Capacitor.isNativePlatform()) {
     try {
       const { uri } = await Filesystem.getUri({
@@ -326,7 +429,12 @@ export async function resolveAudioPlaybackUrl(audio: AudioRecordItem): Promise<s
 }
 
 export async function deleteAudioFileFromDisk(storagePath?: string): Promise<void> {
-  if (!storagePath || !Capacitor.isNativePlatform()) return;
+  if (!storagePath) return;
+  if (storagePath.startsWith('idb:')) {
+    await idbDeleteAudio(storagePath);
+    return;
+  }
+  if (!Capacitor.isNativePlatform()) return;
   await Filesystem.deleteFile({
     path: storagePath,
     directory: Directory.Data
