@@ -1,5 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600&family=Space+Mono:wght@400;700&display=swap');
-
 @font-face {
   font-family: 'SaarSerif';
   src: url('./fonts/LiberationSerif-Regular.ttf') format('truetype');
@@ -73,9 +71,9 @@
   --metal-top: #FAF8F3;
   --metal-bottom: #E4DEC9;
 
-  /* Sutra Labs Two-Voice Typography */
+  /* Sutra Labs Editorial Typography: EB Garamond (Prose), Inter (Controls), Space Mono (Telemetry) */
   --font-serif: 'EB Garamond', 'SaarSerif', Georgia, 'Times New Roman', serif;
-  --font-sans: 'EB Garamond', 'SaarSerif', Georgia, serif;
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-mono: 'Space Mono', 'SaarMono', ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
@@ -1778,26 +1776,55 @@ html, body {
   word-break: break-word;
 }
 
-/* === UNIFIED SUTRA TWO-VOICE TYPOGRAPHY & RENDERED FOLIO PROSE === */
-/* Voice 1 (EB Garamond): All editorial prose, headings, generated Folio text, cards & primary controls */
+/* === UNIFIED SUTRA EDITORIAL TYPOGRAPHY & RENDERED FOLIO PROSE === */
+/* Voice 1 (EB Garamond): Editorial prose, Folio pages, headings & brand wordmark */
+.saar-title,
+.saar-paper-title,
+.saar-prose,
+.saar-folio-page,
+.saar-folio-body,
+.saar-folio-md,
+.saar-folio-empty {
+  font-family: var(--font-serif) !important;
+  font-feature-settings: "kern" 1, "liga" 1;
+}
+
+/* Voice 2 (Inter / System Sans): Crisp small UI controls, buttons, menus, inputs & tape list */
 .saar-shell,
 .saar-shell button,
 .saar-shell input,
 .saar-shell select,
 .saar-shell textarea,
-.saar-paper,
-.saar-paper-title,
-.saar-prose,
-.saar-folio,
-.saar-folio-page,
-.saar-folio-body,
-.saar-folio-md,
-.saar-folio-empty,
-.saar-tape-title,
 .saar-btn,
+.saar-menu-item,
+.saar-tape-title,
+.saar-check-row,
+.saar-ios-banner,
+.saar-sync-check {
+  font-family: var(--font-sans);
+  font-feature-settings: "cv02" 1, "cv03" 1, "cv04" 1;
+}
+
+.saar-btn {
+  font-size: 13px;
+  letter-spacing: -0.005em;
+}
+
+.saar-btn-sm {
+  font-size: 12px;
+}
+
+.saar-tape-title {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.saar-input {
+  font-size: 13.5px;
+}
+
 .saar-menu-item {
-  font-family: var(--font-serif) !important;
-  font-feature-settings: "kern" 1, "liga" 1;
+  font-size: 13px;
 }
 
 /* Voice 2 (Space Mono): Strictly telemetry, LCDs, timestamps, badges, stage tabs, IDs & code */
@@ -1844,6 +1871,7 @@ html, body {
   overflow-wrap: anywhere;
   word-break: break-word;
   color: var(--masi-black);
+  max-width: 68ch;
 }
 
 .saar-folio-md p {
