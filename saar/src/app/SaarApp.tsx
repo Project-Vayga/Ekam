@@ -95,9 +95,17 @@ import { useFormFactor } from './useFormFactor';
 import { YantraKeyringPanel } from '../components/YantraKeyringPanel';
 import { AuthUserProfile, ProfileAvatar } from '../components/ProfileAvatar';
 import {
+  CapabilityPlanResult,
   getModelsForSaarStage,
+  getSaarWalletSummary,
+  loadSaarProcessingGoal,
   ModelExecutionMeta,
+  planSaarAudioCapability,
+  RoutingGoal,
+  runSaarDirectSmaran,
   runSaarGenerateWithMeta,
+  runSaarRambleCapture,
+  saveSaarProcessingGoal,
   translateSaarTextWithMeta,
   yantraAuth,
   yantraRegistry
@@ -136,6 +144,17 @@ const SARVAM_SUPPORTED_PREFIXES = new Set([
 ]);
 
 const OPENROUTER_TIMEOUT_MS = 25000;
+const HEAVY_JOB_COST_THRESHOLD_USD = 0.05;
+const SKIP_SHRUTI_PREF_KEY = 'saar_skip_shruti_for_smaran_v1';
+
+function loadSkipShrutiPref(): boolean {
+  try {
+    const raw = window.localStorage.getItem(SKIP_SHRUTI_PREF_KEY);
+    return raw === null ? true : raw === '1';
+  } catch {
+    return true;
+  }
+}
 
 function isSarvamSupportedLang(lang: SaarLanguageConfig): boolean {
   if (typeof lang.sarvamSupported === 'boolean') return lang.sarvamSupported;
@@ -336,7 +355,9 @@ export const SaarApp: React.FC = () => {
       }
     };
 
+    const onWalletUpdated = () => setRegistryTick((t) => t + 1);
     window.addEventListener('yantra:auth-updated', syncGateFromAuth);
+    window.addEventListener('yantra:wallet-updated', onWalletUpdated);
 
     let urlHandle: { remove: () => Promise<void> } | null = null;
     if (Capacitor.isNativePlatform()) {
@@ -369,6 +390,7 @@ export const SaarApp: React.FC = () => {
 
     return () => {
       window.removeEventListener('yantra:auth-updated', syncGateFromAuth);
+      window.removeEventListener('yantra:wallet-updated', onWalletUpdated);
       void urlHandle?.remove();
     };
   }, []);
@@ -444,6 +466,20 @@ export const SaarApp: React.FC = () => {
   );
   const [lastResolvedLcdLabel, setLastResolvedLcdLabel] = useState<string>('');
   const [lastManthanLcdLabel, setLastManthanLcdLabel] = useState<string>('');
+
+  // Block 3: Goal-Driven Processing Mode (Economy / Fast / Studio Quality) + Pre-Flight Estimate
+  const [processingGoal, setProcessingGoal] = useState<RoutingGoal>(() =>
+    loadSaarProcessingGoal()
+  );
+  const [skipShrutiForSmaran, setSkipShrutiForSmaran] = useState<boolean>(() =>
+    loadSkipShrutiPref()
+  );
+  const [activeAudioPlan, setActiveAudioPlan] = useState<CapabilityPlanResult | null>(null);
+  const [pendingHeavyRun, setPendingHeavyRun] = useState<{
+    kind: 'ramble' | 'smaran_direct';
+    audio: AudioRecordItem;
+    plan: CapabilityPlanResult;
+  } | null>(null);
 
   // Offline / Airplane Mode state
   const [isOnline, setIsOnline] = useState<boolean>(() =>
@@ -773,6 +809,50 @@ export const SaarApp: React.FC = () => {
     setPlaybackUrl(null);
     setLastResolvedLcdLabel('');
   }, [selectedAudioId]);
+
+  useEffect(() => {
+    const audio = vault.audios.find((a) => a.id === selectedAudioId);
+    if (!audio || !isVaultUnlocked || activeTab !== 'vault') {
+      setActiveAudioPlan(null);
+      return;
+    }
+    let cancelled = false;
+    const existingSh = vault.shrutis.find((s) => s.audioId === audio.id);
+    const cachedText = existingSh ? applySpeakerMap(existingSh.transcript, (existingSh as DiarizedShrutiArtifact).speakerMap) : undefined;
+    const task: 'ramble' | 'smaran' | 'transcribe' =
+      runMode === 'shruti_only' ? 'transcribe' : 'smaran';
+
+    void planSaarAudioCapability({
+      task,
+      audio,
+      goal: processingGoal,
+      cachedTranscript: task === 'smaran' ? cachedText : undefined,
+      includeRawTranscript: task === 'smaran' ? !skipShrutiForSmaran : undefined,
+      offlineMode: isOfflineMode,
+      preferredModelId: task === 'transcribe' ? activeShrutiModelId || undefined : undefined
+    })
+      .then((res) => {
+        if (!cancelled) setActiveAudioPlan(res);
+      })
+      .catch(() => {
+        if (!cancelled) setActiveAudioPlan(null);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedAudioId,
+    isVaultUnlocked,
+    activeTab,
+    runMode,
+    processingGoal,
+    skipShrutiForSmaran,
+    isOfflineMode,
+    activeShrutiModelId,
+    vault.audios,
+    vault.shrutis
+  ]);
 
   useEffect(() => {
     if (recState !== 'recording') return;
@@ -1830,9 +1910,321 @@ export const SaarApp: React.FC = () => {
     }
   }
 
+  function handleChangeProcessingGoal(nextGoal: RoutingGoal) {
+    setProcessingGoal(nextGoal);
+    saveSaarProcessingGoal(nextGoal);
+  }
+
+  function handleToggleSkipShruti(nextVal: boolean) {
+    setSkipShrutiForSmaran(nextVal);
+    try {
+      window.localStorage.setItem(SKIP_SHRUTI_PREF_KEY, nextVal ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }
+
+  function formatCompactPlanEstimate(planResult: CapabilityPlanResult | null): string {
+    if (!planResult || planResult.plans.length === 0) return '';
+    const chosen =
+      planResult.plans.find((p) => p.id === planResult.selectedPlanId) || planResult.plans[0];
+    if (!chosen) return '';
+    const costPart =
+      chosen.pricingConfidence === 'free'
+        ? 'Free ($0.00)'
+        : typeof chosen.estimatedCostUsd === 'number'
+        ? `~$${chosen.estimatedCostUsd.toFixed(4)}`
+        : 'Est. unlisted';
+    const notePart =
+      chosen.strategy === 'cached_text_shortcut'
+        ? ' · Reuses cached Shruti'
+        : chosen.skipsShruti
+        ? ' · Direct (skips Shruti)'
+        : chosen.hops === 1
+        ? ' · 1-pass'
+        : ' · 2-pass';
+    return `~${chosen.estimatedLatencySec}s · ${costPart}${notePart}`;
+  }
+
+  async function executeRambleCapture(
+    audio: AudioRecordItem,
+    goalOverride?: RoutingGoal,
+    planIdOverride?: string
+  ) {
+    const goalToUse = goalOverride || processingGoal;
+    const controller = new AbortController();
+    processAbortRef.current = controller;
+    setIsProcessing(true);
+    try {
+      const { signal } = controller;
+      setStatusNote(
+        `RAMBLE (${goalToUse === 'cheapest' ? 'Economy' : goalToUse === 'fastest' ? 'Fast' : 'Studio'}): Polishing directly from audio...`
+      );
+      const res = await runSaarRambleCapture({
+        audio,
+        goal: goalToUse,
+        mode: 'polished_only',
+        planId: planIdOverride,
+        languageHint,
+        offlineMode: isOfflineMode,
+        whisperSize: whisperModel,
+        signal,
+        onProgress: (msg) => {
+          if (!signal.aborted) setStatusNote(msg);
+        }
+      });
+      if (signal.aborted) return;
+
+      const displayLabel = res.displayLabel || res.resolvedModelId;
+      setLastResolvedLcdLabel(displayLabel);
+
+      const polishedEntry: ArtifactPolishedEntry = {
+        text: res.data.polishedText,
+        requestedModelId: res.resolvedModelId,
+        resolvedModel: res.resolvedModelId,
+        isOpenRouter: res.isAggregator,
+        modelDisplayLabel: displayLabel,
+        createdAtIso: new Date().toISOString()
+      };
+
+      const shrutiItem: DiarizedShrutiArtifact = {
+        id: `shr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        audioId: audio.id,
+        tier: res.wireProtocol === 'local_onnx' ? 1 : 2,
+        engineUsed: `Ramble 1-Pass · ${displayLabel}`,
+        requestedModelId: res.resolvedModelId,
+        resolvedModel: res.resolvedModelId,
+        isOpenRouter: res.isAggregator,
+        modelDisplayLabel: displayLabel,
+        languageHint: languageHint || 'auto',
+        transcript: res.data.rawText || res.data.polishedText,
+        polished: polishedEntry,
+        createdAtIso: new Date().toISOString(),
+        speakerMap: {}
+      };
+
+      const nextVault: SaarVaultState = {
+        ...vault,
+        shrutis: [shrutiItem, ...vault.shrutis]
+      };
+      setActiveLangViewByArtifact((prev) => ({ ...prev, [shrutiItem.id]: 'polished' }));
+      setActiveSheet('shruti');
+      const costTag =
+        typeof res.actualCostUsd === 'number' ? ` · $${res.actualCostUsd.toFixed(5)}` : '';
+      await persist(
+        nextVault,
+        `RAMBLE DONE (${res.data.hopsExecuted}-pass) via ${displayLabel}${costTag}.`
+      );
+      setRegistryTick((t) => t + 1);
+    } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted) {
+        setStatusNote('RAMBLE STOPPED BY USER.');
+      } else {
+        setStatusNote(`Error: ${err instanceof Error ? err.message : 'Ramble capture failed'}`);
+      }
+    } finally {
+      if (processAbortRef.current === controller) {
+        processAbortRef.current = null;
+      }
+      setIsProcessing(false);
+    }
+  }
+
+  async function handleRunRambleCapture(skipConfirm = false) {
+    const audio = vault.audios.find((a) => a.id === selectedAudioId);
+    if (!audio || isProcessing) return;
+    if (!isOfflineMode && !yantraRegistry.isVaultUnlocked()) {
+      openKeyVaultUnlockPrompt('Unlock your Key Vault to run 1-pass Ramble Polish.');
+      return;
+    }
+
+    try {
+      const plan = await planSaarAudioCapability({
+        task: 'ramble',
+        audio,
+        goal: processingGoal,
+        includeRawTranscript: false,
+        offlineMode: isOfflineMode
+      });
+      const chosen =
+        plan.plans.find((p) => p.id === plan.selectedPlanId) || plan.plans[0];
+      if (
+        !skipConfirm &&
+        chosen &&
+        typeof chosen.estimatedCostUsd === 'number' &&
+        chosen.estimatedCostUsd >= HEAVY_JOB_COST_THRESHOLD_USD
+      ) {
+        setPendingHeavyRun({ kind: 'ramble', audio, plan });
+        return;
+      }
+    } catch {
+      // proceed directly if pre-flight estimator throws
+    }
+
+    await executeRambleCapture(audio);
+  }
+
+  async function executeDirectSmaran(
+    audio: AudioRecordItem,
+    goalOverride?: RoutingGoal,
+    planIdOverride?: string
+  ) {
+    const goalToUse = goalOverride || processingGoal;
+    const existingShruti = vault.shrutis.find((s) => s.audioId === audio.id);
+    const cachedTranscript = existingShruti ? resolveShrutiTranscript(existingShruti) : undefined;
+    const controller = new AbortController();
+    processAbortRef.current = controller;
+    setIsProcessing(true);
+    try {
+      const { signal } = controller;
+      setStatusNote(
+        cachedTranscript
+          ? 'SMARAN: Summarizing from cached Shruti (0 audio upload)...'
+          : skipShrutiForSmaran
+          ? 'SMARAN: Summarizing directly from audio (skipping Shruti)...'
+          : 'SMARAN: Transcribing & summarizing audio...'
+      );
+      const res = await runSaarDirectSmaran({
+        audio,
+        goal: goalToUse,
+        cachedTranscript,
+        includeShruti: !skipShrutiForSmaran && !cachedTranscript,
+        planId: planIdOverride,
+        languageHint,
+        offlineMode: isOfflineMode,
+        signal,
+        onProgress: (msg) => {
+          if (!signal.aborted) setStatusNote(msg);
+        }
+      });
+      if (signal.aborted) return;
+
+      const displayLabel = res.displayLabel || res.resolvedModelId;
+      setLastResolvedLcdLabel(displayLabel);
+
+      let nextShrutis = vault.shrutis;
+      let linkedShrutiId = existingShruti?.id || '';
+
+      if (!existingShruti && res.data.shrutiText && !res.data.skippedShruti) {
+        const createdShruti: DiarizedShrutiArtifact = {
+          id: `shr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          audioId: audio.id,
+          tier: 2,
+          engineUsed: displayLabel,
+          requestedModelId: res.resolvedModelId,
+          resolvedModel: res.resolvedModelId,
+          isOpenRouter: res.isAggregator,
+          modelDisplayLabel: displayLabel,
+          languageHint: languageHint || 'auto',
+          transcript: res.data.shrutiText,
+          createdAtIso: new Date().toISOString(),
+          speakerMap: {}
+        };
+        linkedShrutiId = createdShruti.id;
+        nextShrutis = [createdShruti, ...vault.shrutis];
+      }
+
+      const smaranItem = {
+        id: `smr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        audioId: audio.id,
+        shrutiId: linkedShrutiId,
+        posture: audio.posture,
+        title: `${audio.title} · ${displayLabel}`,
+        summary: res.data.summaryMarkdown,
+        requestedModelId: res.resolvedModelId,
+        resolvedModel: res.resolvedModelId,
+        isOpenRouter: res.isAggregator,
+        modelDisplayLabel: displayLabel,
+        createdAtIso: new Date().toISOString(),
+        createdAt: new Date().toISOString()
+      } as unknown as SmaranArtifact;
+
+      const nextVault: SaarVaultState = {
+        ...vault,
+        shrutis: nextShrutis,
+        smarans: [smaranItem, ...vault.smarans]
+      };
+      setActiveSheet('smaran');
+      const costTag =
+        typeof res.actualCostUsd === 'number' ? ` · $${res.actualCostUsd.toFixed(5)}` : '';
+      const routeTag = res.data.usedCachedTranscript
+        ? 'cached Shruti'
+        : res.data.skippedShruti
+        ? '1-pass · skipped Shruti'
+        : `${res.data.hopsExecuted}-pass`;
+      await persist(
+        nextVault,
+        `SMARAN DONE (${routeTag}) via ${displayLabel}${costTag}.`
+      );
+      setRegistryTick((t) => t + 1);
+    } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted) {
+        setStatusNote('SMARAN STOPPED BY USER.');
+      } else {
+        setStatusNote(`Error: ${err instanceof Error ? err.message : 'Direct Smaran failed'}`);
+      }
+    } finally {
+      if (processAbortRef.current === controller) {
+        processAbortRef.current = null;
+      }
+      setIsProcessing(false);
+    }
+  }
+
+  async function handleRunDirectSmaran(skipConfirm = false) {
+    const audio = vault.audios.find((a) => a.id === selectedAudioId);
+    if (!audio || isProcessing) return;
+    if (isOfflineMode) {
+      setStatusNote(
+        'AIRPLANE MODE: Cloud models are paused offline. Tap "Go Online & Sync" to run Smaran.'
+      );
+      return;
+    }
+    if (!yantraRegistry.isVaultUnlocked()) {
+      openKeyVaultUnlockPrompt('Unlock your Key Vault to run Direct Smaran.');
+      return;
+    }
+
+    const existingShruti = vault.shrutis.find((s) => s.audioId === audio.id);
+    const cachedTranscript = existingShruti ? resolveShrutiTranscript(existingShruti) : undefined;
+
+    try {
+      const plan = await planSaarAudioCapability({
+        task: 'smaran',
+        audio,
+        goal: processingGoal,
+        cachedTranscript,
+        includeRawTranscript: !skipShrutiForSmaran && !cachedTranscript,
+        offlineMode: false
+      });
+      const chosen =
+        plan.plans.find((p) => p.id === plan.selectedPlanId) || plan.plans[0];
+      if (
+        !skipConfirm &&
+        chosen &&
+        typeof chosen.estimatedCostUsd === 'number' &&
+        chosen.estimatedCostUsd >= HEAVY_JOB_COST_THRESHOLD_USD
+      ) {
+        setPendingHeavyRun({ kind: 'smaran_direct', audio, plan });
+        return;
+      }
+    } catch {
+      // fall through to execution
+    }
+
+    await executeDirectSmaran(audio);
+  }
+
   async function processSelectedAudio() {
     const audio = vault.audios.find((a) => a.id === selectedAudioId);
     if (!audio || isProcessing) return;
+
+    // CaaS Direct Smaran: when user asks for Smaran directly and skipShrutiForSmaran is ON,
+    // bypass intermediate Shruti completely (or reuse cached Shruti with 0 audio upload).
+    if (runMode === 'shruti_smaran' && skipShrutiForSmaran && !isOfflineMode) {
+      await handleRunDirectSmaran(false);
+      return;
+    }
 
     const existingShruti = vault.shrutis.find((s) => s.audioId === audio.id);
     const existingSmaran = vault.smarans.find((s) => s.audioId === audio.id);
@@ -2431,6 +2823,7 @@ export const SaarApp: React.FC = () => {
 
   const authProfile = yantraAuth.getSession() as AuthUserProfile | null;
   const activeWorkspace = yantraRegistry.getActiveWorkspace();
+  const saarWalletSummary = isVaultUnlocked ? getSaarWalletSummary() : null;
 
   const enabledLanguages = languageRoster.filter((l) => l.enabled);
   const recipientTargetLanguages = enabledLanguages.filter(
@@ -3505,6 +3898,21 @@ export const SaarApp: React.FC = () => {
             </span>
           </button>
 
+          {isVaultUnlocked && saarWalletSummary && (
+            <button
+              type="button"
+              className="saar-link-pill is-connected"
+              onClick={() => setActiveTab('settings')}
+              title="View Provider Wallets & Running Credit Ledger"
+            >
+              <span>
+                {saarWalletSummary.totalRemainingUsd !== null
+                  ? `$${saarWalletSummary.totalRemainingUsd.toFixed(2)} LEFT`
+                  : `$${saarWalletSummary.totalSpentUsd.toFixed(4)} SPENT`}
+              </span>
+            </button>
+          )}
+
           <nav className="saar-nav" aria-label="Saar Sections">
             <button
               className={`saar-nav-btn ${activeTab === 'vault' ? 'active' : ''}`}
@@ -3832,10 +4240,67 @@ export const SaarApp: React.FC = () => {
                     ⇄ Kshan
                   </button>
                 </div>
+
+                {recState === 'idle' && (
+                  <button
+                    type="button"
+                    className="saar-btn saar-btn-sm"
+                    style={{ width: '100%' }}
+                    disabled={isProcessing || !activeAudio}
+                    onClick={() => void handleRunRambleCapture(false)}
+                    title="1-Pass Audio → Clean Prose (strips filler words & executes spoken edits directly from audio)"
+                  >
+                    ✦ Ramble Polish (1-Pass)
+                  </button>
+                )}
               </div>
             </div>
 
             <div className="saar-rocker-group">
+              <div style={{ display: 'grid', gap: 4 }}>
+                <div
+                  className="saar-rocker"
+                  style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}
+                  role="group"
+                  aria-label="Processing Mode"
+                >
+                  {(
+                    [
+                      { id: 'cheapest', label: 'Economy' },
+                      { id: 'fastest', label: 'Fast' },
+                      { id: 'best_quality', label: 'Studio' }
+                    ] as Array<{ id: RoutingGoal; label: string }>
+                  ).map((mode) => (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      className={`saar-rocker-btn ${processingGoal === mode.id ? 'active' : ''}`}
+                      onClick={() => handleChangeProcessingGoal(mode.id)}
+                    >
+                      {mode.label}
+                    </button>
+                  ))}
+                </div>
+                {activeAudio && isVaultUnlocked && activeAudioPlan && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 6,
+                      fontFamily: 'var(--font-mono)',
+                      fontSize: 9.5,
+                      color: 'var(--ink-muted)',
+                      padding: '0 2px'
+                    }}
+                  >
+                    <span>{formatCompactPlanEstimate(activeAudioPlan)}</span>
+                    {activeAudioPlan.openRouterFreeOnlyActive && (
+                      <span style={{ color: 'var(--agni-vermilion)' }}>FREE TIER</span>
+                    )}
+                  </div>
+                )}
+              </div>
               <div className="saar-meta-strip">
                 <label style={{ width: '100%' }}>
                   SHRUTI MODEL:{' '}
@@ -4844,6 +5309,80 @@ export const SaarApp: React.FC = () => {
               background: 'var(--chassis-bg)',
               border: '1px solid var(--deck-border)',
               display: 'grid',
+              gap: 10
+            }}
+          >
+            <div>
+              <h3 style={{ margin: 0, fontFamily: 'var(--font-serif)', fontSize: 20 }}>
+                Processing Mode
+              </h3>
+              <p style={{ margin: '2px 0 0', fontSize: 13.5, color: 'var(--ink-muted)' }}>
+                Choose Saar&apos;s default balance of cost, speed, and nuance. You can override this
+                for any tape on the deck.
+              </p>
+            </div>
+            <div
+              className="saar-rocker"
+              style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}
+              role="group"
+              aria-label="Default Processing Mode"
+            >
+              {(
+                [
+                  { id: 'cheapest', label: 'Economy' },
+                  { id: 'fastest', label: 'Fast' },
+                  { id: 'best_quality', label: 'Studio Quality' }
+                ] as Array<{ id: RoutingGoal; label: string }>
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  className={`saar-rocker-btn ${processingGoal === m.id ? 'active' : ''}`}
+                  onClick={() => handleChangeProcessingGoal(m.id)}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+            <div style={{ fontSize: 13, color: 'var(--ink-muted)' }}>
+              {processingGoal === 'cheapest'
+                ? 'Economy: Lowest cost — uses free and efficient models automatically.'
+                : processingGoal === 'fastest'
+                ? 'Fast: Quickest turnaround — minimizes waiting time.'
+                : 'Studio Quality: Maximum accuracy and nuance — best for complex notes and heavy code-mix.'}
+            </div>
+            <label
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 7,
+                fontSize: 13.5,
+                cursor: 'pointer',
+                paddingTop: 4,
+                borderTop: '1px solid var(--paper-border)'
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={skipShrutiForSmaran}
+                onChange={(e) => handleToggleSkipShruti(e.target.checked)}
+                style={{ accentColor: 'var(--agni-vermilion)' }}
+              />
+              <span>
+                Direct Smaran: skip verbatim Shruti when summarizing audio directly (reuses cached
+                Shruti if already transcribed)
+              </span>
+            </label>
+          </div>
+
+          <div
+            style={{
+              marginBottom: 20,
+              padding: 16,
+              borderRadius: 10,
+              background: 'var(--chassis-bg)',
+              border: '1px solid var(--deck-border)',
+              display: 'grid',
               gap: 12
             }}
           >
@@ -5107,6 +5646,97 @@ export const SaarApp: React.FC = () => {
             </div>
           </div>
         </section>
+      )}
+
+      {pendingHeavyRun && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm Processing Mode"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(28, 30, 33, 0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+            zIndex: 1000
+          }}
+          onClick={() => setPendingHeavyRun(null)}
+        >
+          <div
+            style={{
+              maxWidth: 440,
+              width: '100%',
+              background: 'var(--paper-bg)',
+              border: '1px solid var(--deck-border)',
+              borderRadius: 12,
+              padding: 20,
+              display: 'grid',
+              gap: 12,
+              boxShadow: '0 12px 32px rgba(0, 0, 0, 0.22)'
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3
+              style={{
+                margin: 0,
+                fontFamily: 'var(--font-serif)',
+                fontSize: 22,
+                color: 'var(--ink)'
+              }}
+            >
+              Confirm Large Recording
+            </h3>
+            <p style={{ margin: 0, fontSize: 14, color: 'var(--ink-muted)', lineHeight: 1.45 }}>
+              <strong>{pendingHeavyRun.audio.title}</strong> ({pendingHeavyRun.plan.workloadSummary}
+              ). Choose a processing option to continue:
+            </p>
+            <div style={{ display: 'grid', gap: 8 }}>
+              {pendingHeavyRun.plan.plans.map((opt) => {
+                const costStr =
+                  opt.pricingConfidence === 'free'
+                    ? 'Free ($0.00)'
+                    : typeof opt.estimatedCostUsd === 'number'
+                    ? `~$${opt.estimatedCostUsd.toFixed(4)} (~₹${(opt.estimatedCostInr ?? 0).toFixed(2)})`
+                    : 'Unlisted';
+                const isDefault = opt.id === pendingHeavyRun.plan.selectedPlanId;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={isDefault ? 'saar-btn saar-btn-terracotta' : 'saar-btn'}
+                    style={{ textAlign: 'left', display: 'grid', gap: 2 }}
+                    onClick={() => {
+                      const run = pendingHeavyRun;
+                      setPendingHeavyRun(null);
+                      if (run.kind === 'ramble') {
+                        void executeRambleCapture(run.audio, run.plan.goal, opt.id);
+                      } else {
+                        void executeDirectSmaran(run.audio, run.plan.goal, opt.id);
+                      }
+                    }}
+                  >
+                    <span>
+                      <strong>{opt.label}</strong>
+                    </span>
+                    <small style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, opacity: 0.9 }}>
+                      ~{opt.estimatedLatencySec}s · {costStr}
+                    </small>
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                className="saar-btn saar-btn-ghost"
+                onClick={() => setPendingHeavyRun(null)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {deleteTargetAudio && (
