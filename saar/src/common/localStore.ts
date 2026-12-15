@@ -211,7 +211,11 @@ export async function loadVaultState(workspaceId?: string): Promise<SaarVaultSta
   try {
     await Preferences.remove({ key: LEGACY_VAULT_KEY }).catch(() => {});
     const scopedKey = resolveVaultStorageKey(workspaceId);
-    const { value } = await Preferences.get({ key: scopedKey });
+    let { value } = await Preferences.get({ key: scopedKey });
+    if (!value && workspaceId) {
+      const legacyUnscoped = await Preferences.get({ key: VAULT_KEY }).catch(() => ({ value: null }));
+      if (legacyUnscoped?.value) value = legacyUnscoped.value;
+    }
     if (!value) return { ...EMPTY_VAULT_STATE, deletedIds: {}, purgedAudioIds: {} };
     const parsed = JSON.parse(value) as Partial<SaarVaultState>;
     return pruneVaultStateWithTombstones({
@@ -245,6 +249,13 @@ export async function saveVaultState(
 const IDB_NAME = 'saar_audio_blobs_v1';
 const IDB_STORE = 'blobs';
 const idbObjectUrlCache = new Map<string, string>();
+let cloudAudioDownloader: ((audio: AudioRecordItem) => Promise<Blob | null>) | null = null;
+
+export function registerCloudAudioDownloader(
+  loader: (audio: AudioRecordItem) => Promise<Blob | null>
+): void {
+  cloudAudioDownloader = loader;
+}
 
 function openAudioIdb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
@@ -422,7 +433,23 @@ export async function resolveAudioPlaybackUrl(audio: AudioRecordItem): Promise<s
       });
       return Capacitor.convertFileSrc(uri);
     } catch {
-      return null;
+      // fall through to cloud hydration if local native file was cleared
+    }
+  }
+  // Cloud Workspace Archive hydration (Google Drive / OneDrive) after logout/login or cross-device sync
+  if (cloudAudioDownloader && (audio.cloudFileId || audio.id.startsWith('gdrive_') || audio.sizeBytes > 0)) {
+    const cacheKey = `cloud:${audio.cloudFileId || audio.id}`;
+    const existingCloudUrl = idbObjectUrlCache.get(cacheKey);
+    if (existingCloudUrl) return existingCloudUrl;
+    try {
+      const cloudBlob = await cloudAudioDownloader(audio);
+      if (cloudBlob && cloudBlob.size > 0) {
+        const objUrl = URL.createObjectURL(cloudBlob);
+        idbObjectUrlCache.set(cacheKey, objUrl);
+        return objUrl;
+      }
+    } catch {
+      // stay resilient offline
     }
   }
   return null;
