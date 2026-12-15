@@ -97,10 +97,15 @@ import { AuthUserProfile, ProfileAvatar } from '../components/ProfileAvatar';
 import {
   CapabilityPlanResult,
   getModelsForSaarStage,
+  getSaarProviderWallets,
+  getSaarWalletLedger,
   getSaarWalletSummary,
   loadSaarProcessingGoal,
   ModelExecutionMeta,
   planSaarAudioCapability,
+  ProviderWalletState,
+  recordSaarShrutiLedgerEntry,
+  refreshSaarOpenRouterWallet,
   RoutingGoal,
   runSaarDirectSmaran,
   runSaarGenerateWithMeta,
@@ -340,18 +345,14 @@ export const SaarApp: React.FC = () => {
   const [isVaultModalOpen, setIsVaultModalOpen] = useState<boolean>(false);
   const [vaultModalReason, setVaultModalReason] = useState<string>('');
 
+  const hydrateCloudSessionRef = useRef<((advanceGate?: boolean) => Promise<void>) | null>(null);
+  const hydratingCloudRef = useRef<boolean>(false);
+
   // Wire Capacitor 7 App plugin deep-link listener (warm resume + cold start) and auth-updated event
   useEffect(() => {
     const syncGateFromAuth = () => {
       if (yantraAuth.isUnlocked()) {
-        void hydrateCloudSession();
-        setEntryGate((prev) =>
-          prev === 'auth'
-            ? yantraRegistry.getActiveWorkspace()
-              ? 'app'
-              : 'workspace'
-            : prev
-        );
+        void hydrateCloudSessionRef.current?.(true);
       }
     };
 
@@ -364,14 +365,7 @@ export const SaarApp: React.FC = () => {
       const handleIncomingUrl = (url?: string) => {
         if (!url) return;
         if (yantraAuth.handleOAuthCallbackUrl(url)) {
-          void hydrateCloudSession();
-          setEntryGate((prev) =>
-            prev === 'auth'
-              ? yantraRegistry.getActiveWorkspace()
-                ? 'app'
-                : 'workspace'
-              : prev
-          );
+          void hydrateCloudSessionRef.current?.(true);
         }
       };
 
@@ -480,6 +474,9 @@ export const SaarApp: React.FC = () => {
     audio: AudioRecordItem;
     plan: CapabilityPlanResult;
   } | null>(null);
+  const [isDeckModelPinned, setIsDeckModelPinned] = useState<boolean>(false);
+  const [isWalletPopoverOpen, setIsWalletPopoverOpen] = useState<boolean>(false);
+  const [isRefreshingWalletPeek, setIsRefreshingWalletPeek] = useState<boolean>(false);
 
   // Offline / Airplane Mode state
   const [isOnline, setIsOnline] = useState<boolean>(() =>
@@ -519,6 +516,8 @@ export const SaarApp: React.FC = () => {
   // Wire Android native Back button / gesture so menus, modals, and tabs unwind cleanly
   const backStateRef = useRef({
     openMenuId: null as string | null,
+    isWalletPopoverOpen: false,
+    hasPendingHeavyRun: false,
     deleteTargetAudio: null as AudioRecordItem | null,
     isVaultModalOpen: false,
     isKshanSyncOpen: false,
@@ -529,6 +528,8 @@ export const SaarApp: React.FC = () => {
   });
   backStateRef.current = {
     openMenuId,
+    isWalletPopoverOpen,
+    hasPendingHeavyRun: Boolean(pendingHeavyRun),
     deleteTargetAudio,
     isVaultModalOpen,
     isKshanSyncOpen,
@@ -543,12 +544,19 @@ export const SaarApp: React.FC = () => {
     let backHandle: { remove: () => Promise<void> } | null = null;
     void CapacitorApp.addListener('backButton', () => {
       const s = backStateRef.current;
-      if (s.openMenuId) {
+      if (s.isWalletPopoverOpen) {
+        setIsWalletPopoverOpen(false);
+      } else if (s.hasPendingHeavyRun) {
+        setPendingHeavyRun(null);
+      } else if (s.openMenuId) {
         setOpenMenuId(null);
       } else if (s.deleteTargetAudio) {
         setDeleteTargetAudio(null);
       } else if (s.isVaultModalOpen) {
         setIsVaultModalOpen(false);
+    setIsWalletPopoverOpen(false);
+    setPendingHeavyRun(null);
+    setIsDeckModelPinned(false);
         setVaultModalReason('');
       } else if (s.isKshanSyncOpen) {
         setIsKshanSyncOpen(false);
@@ -822,6 +830,10 @@ export const SaarApp: React.FC = () => {
     const task: 'ramble' | 'smaran' | 'transcribe' =
       runMode === 'shruti_only' ? 'transcribe' : 'smaran';
 
+    const strictPin =
+      isDeckModelPinned ||
+      (Boolean(activeSmaranModelId) && activeSmaranModelId.toLowerCase().includes('openrouter'));
+
     void planSaarAudioCapability({
       task,
       audio,
@@ -829,7 +841,9 @@ export const SaarApp: React.FC = () => {
       cachedTranscript: task === 'smaran' ? cachedText : undefined,
       includeRawTranscript: task === 'smaran' ? !skipShrutiForSmaran : undefined,
       offlineMode: isOfflineMode,
-      preferredModelId: task === 'transcribe' ? activeShrutiModelId || undefined : undefined
+      preferredModelId: activeShrutiModelId || undefined,
+      preferredLlmModelId: activeSmaranModelId || undefined,
+      strictPreferredModel: strictPin
     })
       .then((res) => {
         if (!cancelled) setActiveAudioPlan(res);
@@ -850,6 +864,8 @@ export const SaarApp: React.FC = () => {
     skipShrutiForSmaran,
     isOfflineMode,
     activeShrutiModelId,
+    activeSmaranModelId,
+    isDeckModelPinned,
     vault.audios,
     vault.shrutis
   ]);
@@ -862,7 +878,9 @@ export const SaarApp: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [recState]);
 
-  async function hydrateCloudSession() {
+  async function hydrateCloudSession(advanceGate = false) {
+    if (hydratingCloudRef.current) return;
+    hydratingCloudRef.current = true;
     try {
       const provider = yantraAuth.getSession()?.provider;
       if (provider === 'google' || provider === 'microsoft') {
@@ -876,14 +894,39 @@ export const SaarApp: React.FC = () => {
         setVault(localScoped);
         setSelectedAudioId(localScoped.audios[0]?.id || '');
         setTargetMannanId(localScoped.mannans[0]?.id || '');
+        if (advanceGate) {
+          setEntryGate((prev) => (prev === 'auth' ? 'app' : prev));
+        }
         await syncWorkspaceArchive();
       } else {
-        resetInMemoryWorkspaceView();
+        if (provider === 'local') {
+          const localFallback = await loadVaultState(undefined);
+          setVault(localFallback);
+          setSelectedAudioId(localFallback.audios[0]?.id || '');
+          setTargetMannanId(localFallback.mannans[0]?.id || '');
+          if (advanceGate) setEntryGate('app');
+        } else {
+          resetInMemoryWorkspaceView();
+          if (advanceGate) {
+            setEntryGate((prev) => (prev === 'auth' ? 'workspace' : prev));
+          }
+        }
       }
     } catch {
-      // stay resilient offline
+      if (advanceGate) {
+        setEntryGate((prev) =>
+          prev === 'auth'
+            ? yantraRegistry.getActiveWorkspace()
+              ? 'app'
+              : 'workspace'
+            : prev
+        );
+      }
+    } finally {
+      hydratingCloudRef.current = false;
     }
   }
+  hydrateCloudSessionRef.current = hydrateCloudSession;
 
   async function syncWorkspaceArchive() {
     try {
@@ -998,10 +1041,16 @@ export const SaarApp: React.FC = () => {
         appSubtitle="SHRUTI · SMARAN · MANNAN"
         brandIcon={<SaarLogoMark size={42} customLogoUrl={customLogoUrl} />}
         onAuthenticated={() => {
-          void hydrateCloudSession();
-          setEntryGate(yantraRegistry.getActiveWorkspace() ? 'app' : 'workspace');
+          void hydrateCloudSession(true);
         }}
-        onContinueOffline={() => setEntryGate('app')}
+        onContinueOffline={() => {
+          void loadVaultState(getActiveWorkspaceScopeId()).then((loaded) => {
+            setVault(loaded);
+            setSelectedAudioId(loaded.audios[0]?.id || '');
+            setTargetMannanId(loaded.mannans[0]?.id || '');
+          });
+          setEntryGate('app');
+        }}
       />
     );
   }
@@ -1508,7 +1557,15 @@ export const SaarApp: React.FC = () => {
   }
 
   async function handleToggleListen(audio: AudioRecordItem) {
-    if (audio.sizeBytes === 0 || (!audio.storagePath && !audio.dataUrlOrBlobUrl)) {
+    const hasCloudSource = Boolean(
+      audio.cloudFileId || audio.id.startsWith('gdrive_') || audio.id.startsWith('odrive_')
+    );
+    if (
+      audio.sizeBytes === 0 &&
+      !audio.storagePath &&
+      !audio.dataUrlOrBlobUrl &&
+      !hasCloudSource
+    ) {
       setStatusNote('Raw audio purged to save Vault space — full text remains in Folio.');
       return;
     }
@@ -1911,6 +1968,7 @@ export const SaarApp: React.FC = () => {
   }
 
   function handleChangeProcessingGoal(nextGoal: RoutingGoal) {
+    setIsDeckModelPinned(false);
     setProcessingGoal(nextGoal);
     saveSaarProcessingGoal(nextGoal);
   }
@@ -1929,21 +1987,22 @@ export const SaarApp: React.FC = () => {
     const chosen =
       planResult.plans.find((p) => p.id === planResult.selectedPlanId) || planResult.plans[0];
     if (!chosen) return '';
+    const modelRoute = chosen.steps.map((s) => s.modelId).join(' → ');
     const costPart =
       chosen.pricingConfidence === 'free'
-        ? 'Free ($0.00)'
+        ? 'Free'
         : typeof chosen.estimatedCostUsd === 'number'
         ? `~$${chosen.estimatedCostUsd.toFixed(4)}`
         : 'Est. unlisted';
     const notePart =
       chosen.strategy === 'cached_text_shortcut'
-        ? ' · Reuses cached Shruti'
+        ? ' · Cached Shruti'
         : chosen.skipsShruti
-        ? ' · Direct (skips Shruti)'
+        ? ' · Direct'
         : chosen.hops === 1
         ? ' · 1-pass'
         : ' · 2-pass';
-    return `~${chosen.estimatedLatencySec}s · ${costPart}${notePart}`;
+    return `${modelRoute} · ~${chosen.estimatedLatencySec}s · ${costPart}${notePart}`;
   }
 
   async function executeRambleCapture(
@@ -1960,6 +2019,9 @@ export const SaarApp: React.FC = () => {
       setStatusNote(
         `RAMBLE (${goalToUse === 'cheapest' ? 'Economy' : goalToUse === 'fastest' ? 'Fast' : 'Studio'}): Polishing directly from audio...`
       );
+      const strictPin =
+        isDeckModelPinned ||
+        (Boolean(activeSmaranModelId) && activeSmaranModelId.toLowerCase().includes('openrouter'));
       const res = await runSaarRambleCapture({
         audio,
         goal: goalToUse,
@@ -1968,6 +2030,9 @@ export const SaarApp: React.FC = () => {
         languageHint,
         offlineMode: isOfflineMode,
         whisperSize: whisperModel,
+        preferredModelId: activeShrutiModelId || undefined,
+        preferredLlmModelId: activeSmaranModelId || undefined,
+        strictPreferredModel: strictPin,
         signal,
         onProgress: (msg) => {
           if (!signal.aborted) setStatusNote(msg);
@@ -2039,12 +2104,18 @@ export const SaarApp: React.FC = () => {
     }
 
     try {
+      const strictPin =
+        isDeckModelPinned ||
+        (Boolean(activeSmaranModelId) && activeSmaranModelId.toLowerCase().includes('openrouter'));
       const plan = await planSaarAudioCapability({
         task: 'ramble',
         audio,
         goal: processingGoal,
         includeRawTranscript: false,
-        offlineMode: isOfflineMode
+        offlineMode: isOfflineMode,
+        preferredModelId: activeShrutiModelId || undefined,
+        preferredLlmModelId: activeSmaranModelId || undefined,
+        strictPreferredModel: strictPin
       });
       const chosen =
         plan.plans.find((p) => p.id === plan.selectedPlanId) || plan.plans[0];
@@ -2084,6 +2155,9 @@ export const SaarApp: React.FC = () => {
           ? 'SMARAN: Summarizing directly from audio (skipping Shruti)...'
           : 'SMARAN: Transcribing & summarizing audio...'
       );
+      const strictPin =
+        isDeckModelPinned ||
+        (Boolean(activeSmaranModelId) && activeSmaranModelId.toLowerCase().includes('openrouter'));
       const res = await runSaarDirectSmaran({
         audio,
         goal: goalToUse,
@@ -2092,6 +2166,9 @@ export const SaarApp: React.FC = () => {
         planId: planIdOverride,
         languageHint,
         offlineMode: isOfflineMode,
+        preferredModelId: activeShrutiModelId || undefined,
+        preferredLlmModelId: activeSmaranModelId || undefined,
+        strictPreferredModel: strictPin,
         signal,
         onProgress: (msg) => {
           if (!signal.aborted) setStatusNote(msg);
@@ -2189,13 +2266,19 @@ export const SaarApp: React.FC = () => {
     const cachedTranscript = existingShruti ? resolveShrutiTranscript(existingShruti) : undefined;
 
     try {
+      const strictPin =
+        isDeckModelPinned ||
+        (Boolean(activeSmaranModelId) && activeSmaranModelId.toLowerCase().includes('openrouter'));
       const plan = await planSaarAudioCapability({
         task: 'smaran',
         audio,
         goal: processingGoal,
         cachedTranscript,
         includeRawTranscript: !skipShrutiForSmaran && !cachedTranscript,
-        offlineMode: false
+        offlineMode: false,
+        preferredModelId: activeShrutiModelId || undefined,
+        preferredLlmModelId: activeSmaranModelId || undefined,
+        strictPreferredModel: strictPin
       });
       const chosen =
         plan.plans.find((p) => p.id === plan.selectedPlanId) || plan.plans[0];
@@ -2349,6 +2432,15 @@ export const SaarApp: React.FC = () => {
         if (shruti.modelDisplayLabel) {
           setLastResolvedLcdLabel(shruti.modelDisplayLabel);
         }
+        recordSaarShrutiLedgerEntry({
+          providerId:
+            shrutiModel!.protocol === 'local'
+              ? 'local'
+              : shrutiModel!.labId || shrutiModel!.provider,
+          modelId: shruti.resolvedModel || shrutiModel!.id,
+          audio,
+          transcriptText: shruti.transcript
+        });
         afterShruti = {
           ...vault,
           shrutis: [shruti, ...vault.shrutis]
@@ -2824,6 +2916,45 @@ export const SaarApp: React.FC = () => {
   const authProfile = yantraAuth.getSession() as AuthUserProfile | null;
   const activeWorkspace = yantraRegistry.getActiveWorkspace();
   const saarWalletSummary = isVaultUnlocked ? getSaarWalletSummary() : null;
+  const saarProviderWallets = isVaultUnlocked ? getSaarProviderWallets() : {};
+  const saarRecentLedger = isVaultUnlocked ? getSaarWalletLedger(5) : [];
+  const saarKeyedProviderIds = isVaultUnlocked
+    ? Array.from(
+        new Set([
+          ...yantraRegistry.getConfiguredLabIds(),
+          ...Object.keys(saarProviderWallets)
+        ])
+      )
+    : [];
+
+  function formatPeekWalletLine(labId: string, w?: ProviderWalletState): string {
+    if (!w) return 'No balance set · tracking spend';
+    if (w.exhausted) return '⚠ Quota Exhausted (402)';
+    if (w.mode === 'live_api') {
+      const rem =
+        typeof w.remainingUsd === 'number'
+          ? `$${w.remainingUsd.toFixed(4)} left`
+          : w.isFreeTier
+          ? 'Free Tier'
+          : 'Pay-as-you-go';
+      const today =
+        typeof w.spentTodayUsd === 'number' ? ` · $${w.spentTodayUsd.toFixed(4)} today` : '';
+      return `${rem} · $${w.spentTotalUsd.toFixed(4)} total${today}`;
+    }
+    if (w.mode === 'self_tracked' && typeof w.remainingInCurrency === 'number') {
+      const sym = w.currency === 'INR' ? '₹' : '$';
+      const remStr =
+        w.currency === 'INR'
+          ? `${sym}${w.remainingInCurrency.toFixed(2)}`
+          : `${sym}${w.remainingInCurrency.toFixed(4)}`;
+      const spentStr =
+        w.currency === 'INR'
+          ? `₹${(w.spentTotalUsd * 85).toFixed(2)}`
+          : `$${w.spentTotalUsd.toFixed(4)}`;
+      return `${remStr} left · ${spentStr} spent`;
+    }
+    return `$${w.spentTotalUsd.toFixed(5)} (~₹${(w.spentTotalUsd * 85).toFixed(2)}) spent`;
+  }
 
   const enabledLanguages = languageRoster.filter((l) => l.enabled);
   const recipientTargetLanguages = enabledLanguages.filter(
@@ -3852,7 +3983,10 @@ export const SaarApp: React.FC = () => {
     <div
       className="saar-shell"
       data-form-factor={formFactor}
-      onClick={() => openMenuId && setOpenMenuId(null)}
+      onClick={() => {
+        if (openMenuId) setOpenMenuId(null);
+        if (isWalletPopoverOpen) setIsWalletPopoverOpen(false);
+      }}
     >
       <header className="saar-topbar">
         <div className="saar-brand">
@@ -3899,18 +4033,192 @@ export const SaarApp: React.FC = () => {
           </button>
 
           {isVaultUnlocked && saarWalletSummary && (
-            <button
-              type="button"
-              className="saar-link-pill is-connected"
-              onClick={() => setActiveTab('settings')}
-              title="View Provider Wallets & Running Credit Ledger"
-            >
-              <span>
-                {saarWalletSummary.totalRemainingUsd !== null
-                  ? `$${saarWalletSummary.totalRemainingUsd.toFixed(2)} LEFT`
-                  : `$${saarWalletSummary.totalSpentUsd.toFixed(4)} SPENT`}
-              </span>
-            </button>
+            <div className="saar-menu-wrap" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                className="saar-link-pill is-connected"
+                onClick={() => setIsWalletPopoverOpen((v) => !v)}
+                title="Peek into per-provider wallet balances & recent credit ledger"
+              >
+                <span>
+                  WALLET
+                  {saarWalletSummary.ledgerCount > 0
+                    ? ` · $${saarWalletSummary.totalSpentUsd.toFixed(4)}`
+                    : ''}
+                  {' ▾'}
+                </span>
+              </button>
+
+              {isWalletPopoverOpen && (
+                <div
+                  className="saar-menu"
+                  style={{
+                    right: 0,
+                    left: 'auto',
+                    width: 310,
+                    maxWidth: 'calc(100vw - 24px)',
+                    padding: 12,
+                    display: 'grid',
+                    gap: 10
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 8,
+                      borderBottom: '1px solid var(--paper-border)',
+                      paddingBottom: 6
+                    }}
+                  >
+                    <strong style={{ fontFamily: 'var(--font-serif)', fontSize: 16 }}>
+                      Provider Wallets
+                    </strong>
+                    <div style={{ display: 'inline-flex', gap: 4 }}>
+                      {yantraRegistry.hasProviderKey('openrouter') && (
+                        <button
+                          type="button"
+                          className="saar-btn saar-btn-sm"
+                          disabled={isRefreshingWalletPeek}
+                          onClick={() => {
+                            setIsRefreshingWalletPeek(true);
+                            void refreshSaarOpenRouterWallet()
+                              .then(() => setRegistryTick((t) => t + 1))
+                              .catch(() => {})
+                              .finally(() => setIsRefreshingWalletPeek(false));
+                          }}
+                          title="Refresh live OpenRouter balance"
+                        >
+                          {isRefreshingWalletPeek ? '…' : '↻'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="saar-btn saar-btn-sm"
+                        onClick={() => {
+                          setIsWalletPopoverOpen(false);
+                          setActiveTab('settings');
+                        }}
+                      >
+                        Manage →
+                      </button>
+                    </div>
+                  </div>
+
+                  {saarKeyedProviderIds.length === 0 ? (
+                    <div style={{ fontSize: 12.5, color: 'var(--ink-muted)' }}>
+                      No API keys saved yet.
+                    </div>
+                  ) : (
+                    <div style={{ display: 'grid', gap: 6 }}>
+                      {saarKeyedProviderIds.map((labId) => {
+                        const w = yantraRegistry.getProviderWallet(labId);
+                        return (
+                          <div
+                            key={labId}
+                            style={{
+                              padding: '6px 8px',
+                              borderRadius: 6,
+                              background: 'var(--chassis-bg)',
+                              border: '1px solid var(--paper-border)',
+                              display: 'grid',
+                              gap: 2
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                fontSize: 12.5
+                              }}
+                            >
+                              <strong style={{ textTransform: 'capitalize' }}>
+                                {w?.label || labId}
+                              </strong>
+                              <span
+                                style={{
+                                  fontFamily: 'var(--font-mono)',
+                                  fontSize: 9,
+                                  color: w?.exhausted
+                                    ? 'var(--agni-vermilion)'
+                                    : 'var(--ink-muted)'
+                                }}
+                              >
+                                {w?.mode === 'live_api'
+                                  ? 'LIVE'
+                                  : w?.mode === 'self_tracked'
+                                  ? 'TRACKED'
+                                  : 'LOG'}
+                              </span>
+                            </div>
+                            <div
+                              style={{
+                                fontFamily: 'var(--font-mono)',
+                                fontSize: 10.5,
+                                color: 'var(--ink)'
+                              }}
+                            >
+                              {formatPeekWalletLine(labId, w)}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {saarRecentLedger.length > 0 && (
+                    <div
+                      style={{
+                        borderTop: '1px solid var(--paper-border)',
+                        paddingTop: 6,
+                        display: 'grid',
+                        gap: 4
+                      }}
+                    >
+                      <div
+                        style={{
+                          fontFamily: 'var(--font-mono)',
+                          fontSize: 9.5,
+                          color: 'var(--ink-muted)',
+                          letterSpacing: '0.06em'
+                        }}
+                      >
+                        RECENT RUNS ({saarWalletSummary.ledgerCount} TOTAL)
+                      </div>
+                      {saarRecentLedger.map((row) => (
+                        <div
+                          key={row.id}
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: 6,
+                            fontFamily: 'var(--font-mono)',
+                            fontSize: 10,
+                            color: 'var(--ink)'
+                          }}
+                        >
+                          <span
+                            style={{
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap'
+                            }}
+                          >
+                            {row.capability} · {row.modelId}
+                          </span>
+                          <strong style={{ flexShrink: 0 }}>
+                            ${row.actualCostUsd.toFixed(5)}
+                          </strong>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           )}
 
           <nav className="saar-nav" aria-label="Saar Sections">
@@ -4295,9 +4603,30 @@ export const SaarApp: React.FC = () => {
                     }}
                   >
                     <span>{formatCompactPlanEstimate(activeAudioPlan)}</span>
-                    {activeAudioPlan.openRouterFreeOnlyActive && (
-                      <span style={{ color: 'var(--agni-vermilion)' }}>FREE TIER</span>
-                    )}
+                    <span style={{ display: 'inline-flex', gap: 4, flexShrink: 0 }}>
+                      {isDeckModelPinned && (
+                        <button
+                          type="button"
+                          onClick={() => setIsDeckModelPinned(false)}
+                          style={{
+                            border: 'none',
+                            background: 'transparent',
+                            padding: 0,
+                            fontFamily: 'var(--font-mono)',
+                            fontSize: 9.5,
+                            color: 'var(--agni-vermilion)',
+                            cursor: 'pointer',
+                            textDecoration: 'underline'
+                          }}
+                          title="Return to automatic Goal routing"
+                        >
+                          PINNED (Auto)
+                        </button>
+                      )}
+                      {activeAudioPlan.openRouterFreeOnlyActive && (
+                        <span style={{ color: 'var(--agni-vermilion)' }}>FREE TIER</span>
+                      )}
+                    </span>
                   </div>
                 )}
               </div>
@@ -4308,7 +4637,10 @@ export const SaarApp: React.FC = () => {
                     className="saar-inline-select"
                     value={activeShrutiModelId}
                     disabled={!canPickStageModel}
-                    onChange={(e) => setShrutiModelId(e.target.value)}
+                    onChange={(e) => {
+                      setShrutiModelId(e.target.value);
+                      setIsDeckModelPinned(true);
+                    }}
                   >
                     {shrutiModels.length === 0 ? (
                       <option value="">
@@ -4333,7 +4665,10 @@ export const SaarApp: React.FC = () => {
                       className="saar-inline-select"
                       value={activeSmaranModelId}
                       disabled={!canPickStageModel}
-                      onChange={(e) => setSmaranModelId(e.target.value)}
+                      onChange={(e) => {
+                      setSmaranModelId(e.target.value);
+                      setIsDeckModelPinned(true);
+                    }}
                     >
                       {smaranModels.length === 0 ? (
                         <option value="">
