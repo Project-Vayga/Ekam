@@ -2927,33 +2927,58 @@ export const SaarApp: React.FC = () => {
       )
     : [];
 
-  function formatPeekWalletLine(labId: string, w?: ProviderWalletState): string {
-    if (!w) return 'No balance set · tracking spend';
-    if (w.exhausted) return '⚠ Quota Exhausted (402)';
+  function formatWalletProviderTitle(labId: string, w?: ProviderWalletState): string {
+    const low = labId.toLowerCase();
+    if (low.includes('openrouter')) return 'OpenRouter';
+    if (low.includes('sarvam')) return 'Sarvam AI';
+    if (low.includes('google') || low.includes('gemini')) return 'Google Gemini';
+    if (low.includes('anthropic')) return 'Anthropic';
+    if (low.includes('openai')) return 'OpenAI';
+    if (low.includes('subq')) return 'SubQ';
+    const raw = (w?.label || labId || '').trim();
+    if (!raw || /^sk-or-/i.test(raw)) return labId;
+    return raw;
+  }
+
+  function formatPeekWalletParts(
+    w?: ProviderWalletState
+  ): { primary: string; secondary: string } {
+    if (!w) {
+      return { primary: 'Spend tracking', secondary: 'Set balance in Keys' };
+    }
+    if (w.exhausted) {
+      return { primary: '⚠ $0.00 (402)', secondary: 'Top up required' };
+    }
     if (w.mode === 'live_api') {
-      const rem =
+      const primary =
         typeof w.remainingUsd === 'number'
           ? `$${w.remainingUsd.toFixed(4)} left`
           : w.isFreeTier
           ? 'Free Tier'
           : 'Pay-as-you-go';
-      const today =
+      const todayPart =
         typeof w.spentTodayUsd === 'number' ? ` · $${w.spentTodayUsd.toFixed(4)} today` : '';
-      return `${rem} · $${w.spentTotalUsd.toFixed(4)} total${today}`;
+      return {
+        primary,
+        secondary: `$${w.spentTotalUsd.toFixed(4)} total${todayPart}`
+      };
     }
     if (w.mode === 'self_tracked' && typeof w.remainingInCurrency === 'number') {
       const sym = w.currency === 'INR' ? '₹' : '$';
-      const remStr =
+      const primary =
         w.currency === 'INR'
-          ? `${sym}${w.remainingInCurrency.toFixed(2)}`
-          : `${sym}${w.remainingInCurrency.toFixed(4)}`;
-      const spentStr =
+          ? `${sym}${w.remainingInCurrency.toFixed(2)} left`
+          : `${sym}${w.remainingInCurrency.toFixed(4)} left`;
+      const secondary =
         w.currency === 'INR'
-          ? `₹${(w.spentTotalUsd * 85).toFixed(2)}`
-          : `$${w.spentTotalUsd.toFixed(4)}`;
-      return `${remStr} left · ${spentStr} spent`;
+          ? `₹${(w.spentTotalUsd * 85).toFixed(2)} spent`
+          : `$${w.spentTotalUsd.toFixed(4)} spent`;
+      return { primary, secondary };
     }
-    return `$${w.spentTotalUsd.toFixed(5)} (~₹${(w.spentTotalUsd * 85).toFixed(2)}) spent`;
+    return {
+      primary: `$${w.spentTotalUsd.toFixed(5)} spent`,
+      secondary: `~₹${(w.spentTotalUsd * 85).toFixed(2)} · no balance cap`
+    };
   }
 
   const enabledLanguages = languageRoster.filter((l) => l.enabled);
@@ -4051,14 +4076,27 @@ export const SaarApp: React.FC = () => {
 
               {isWalletPopoverOpen && (
                 <div
-                  className="saar-menu"
+                  role="dialog"
+                  aria-label="Provider Wallets & Recent Runs"
                   style={{
-                    right: 0,
-                    left: 'auto',
-                    width: 310,
-                    maxWidth: 'calc(100vw - 24px)',
-                    padding: 12,
+                    position: 'fixed',
+                    top: 62,
+                    right: 16,
+                    width: 'min(390px, calc(100vw - 24px))',
+                    maxHeight: 'calc(100vh - 84px)',
+                    overflowY: 'auto',
+                    overflowX: 'hidden',
+                    boxSizing: 'border-box',
+                    background: 'var(--paper-bg)',
+                    color: 'var(--ink)',
+                    border: '1px solid var(--deck-border)',
+                    borderTop: '3px solid var(--agni-vermilion)',
+                    borderRadius: 12,
+                    padding: 14,
+                    boxShadow: '0 14px 36px rgba(28, 30, 33, 0.22)',
+                    zIndex: 1100,
                     display: 'grid',
+                    gridTemplateColumns: 'minmax(0, 1fr)',
                     gap: 10
                   }}
                 >
@@ -4069,13 +4107,26 @@ export const SaarApp: React.FC = () => {
                       alignItems: 'center',
                       gap: 8,
                       borderBottom: '1px solid var(--paper-border)',
-                      paddingBottom: 6
+                      paddingBottom: 8,
+                      minWidth: 0
                     }}
                   >
-                    <strong style={{ fontFamily: 'var(--font-serif)', fontSize: 16 }}>
-                      Provider Wallets
-                    </strong>
-                    <div style={{ display: 'inline-flex', gap: 4 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div
+                        style={{
+                          fontFamily: 'var(--font-mono)',
+                          fontSize: 9.5,
+                          letterSpacing: '0.08em',
+                          color: 'var(--ink-muted)'
+                        }}
+                      >
+                        CREDIT PASSBOOK
+                      </div>
+                      <strong style={{ fontFamily: 'var(--font-serif)', fontSize: 18 }}>
+                        Provider Wallets
+                      </strong>
+                    </div>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
                       {yantraRegistry.hasProviderKey('openrouter') && (
                         <button
                           type="button"
@@ -4103,27 +4154,47 @@ export const SaarApp: React.FC = () => {
                       >
                         Manage →
                       </button>
+                      <button
+                        type="button"
+                        className="saar-btn saar-btn-sm saar-btn-ghost"
+                        onClick={() => setIsWalletPopoverOpen(false)}
+                        aria-label="Close wallet panel"
+                      >
+                        ✕
+                      </button>
                     </div>
                   </div>
 
                   {saarKeyedProviderIds.length === 0 ? (
-                    <div style={{ fontSize: 12.5, color: 'var(--ink-muted)' }}>
-                      No API keys saved yet.
+                    <div style={{ fontSize: 13, color: 'var(--ink-muted)' }}>
+                      No API keys saved yet. Open Manage to add keys.
                     </div>
                   ) : (
-                    <div style={{ display: 'grid', gap: 6 }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 7 }}>
                       {saarKeyedProviderIds.map((labId) => {
                         const w = yantraRegistry.getProviderWallet(labId);
+                        const parts = formatPeekWalletParts(w);
+                        const badgeBg = w?.exhausted
+                          ? '#9E2A1C'
+                          : w?.mode === 'live_api'
+                          ? '#1D6B42'
+                          : w?.mode === 'self_tracked'
+                          ? '#5C4033'
+                          : '#6D6860';
                         return (
                           <div
                             key={labId}
                             style={{
-                              padding: '6px 8px',
-                              borderRadius: 6,
+                              padding: '8px 10px',
+                              borderRadius: 8,
                               background: 'var(--chassis-bg)',
-                              border: '1px solid var(--paper-border)',
+                              border: w?.exhausted
+                                ? '1px solid var(--agni-vermilion)'
+                                : '1px solid var(--paper-border)',
                               display: 'grid',
-                              gap: 2
+                              gridTemplateColumns: 'minmax(0, 1fr)',
+                              gap: 3,
+                              minWidth: 0
                             }}
                           >
                             <div
@@ -4131,36 +4202,73 @@ export const SaarApp: React.FC = () => {
                                 display: 'flex',
                                 justifyContent: 'space-between',
                                 alignItems: 'center',
-                                fontSize: 12.5
+                                gap: 8,
+                                minWidth: 0
                               }}
                             >
-                              <strong style={{ textTransform: 'capitalize' }}>
-                                {w?.label || labId}
+                              <strong
+                                style={{
+                                  fontFamily: 'var(--font-serif)',
+                                  fontSize: 15,
+                                  color: 'var(--ink)',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap'
+                                }}
+                              >
+                                {formatWalletProviderTitle(labId, w)}
                               </strong>
                               <span
                                 style={{
                                   fontFamily: 'var(--font-mono)',
                                   fontSize: 9,
-                                  color: w?.exhausted
-                                    ? 'var(--agni-vermilion)'
-                                    : 'var(--ink-muted)'
+                                  fontWeight: 700,
+                                  letterSpacing: '0.05em',
+                                  padding: '2px 6px',
+                                  borderRadius: 4,
+                                  background: badgeBg,
+                                  color: '#FFFFFF',
+                                  flexShrink: 0
                                 }}
                               >
-                                {w?.mode === 'live_api'
+                                {w?.exhausted
+                                  ? '402'
+                                  : w?.mode === 'live_api'
                                   ? 'LIVE'
                                   : w?.mode === 'self_tracked'
                                   ? 'TRACKED'
-                                  : 'LOG'}
+                                  : 'SPEND'}
                               </span>
                             </div>
                             <div
                               style={{
-                                fontFamily: 'var(--font-mono)',
-                                fontSize: 10.5,
-                                color: 'var(--ink)'
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'baseline',
+                                gap: 8,
+                                flexWrap: 'wrap',
+                                minWidth: 0
                               }}
                             >
-                              {formatPeekWalletLine(labId, w)}
+                              <span
+                                style={{
+                                  fontFamily: 'var(--font-mono)',
+                                  fontSize: 12,
+                                  fontWeight: 700,
+                                  color: 'var(--ink)'
+                                }}
+                              >
+                                {parts.primary}
+                              </span>
+                              <span
+                                style={{
+                                  fontFamily: 'var(--font-mono)',
+                                  fontSize: 10,
+                                  color: 'var(--ink-muted)'
+                                }}
+                              >
+                                {parts.secondary}
+                              </span>
                             </div>
                           </div>
                         );
@@ -4172,17 +4280,20 @@ export const SaarApp: React.FC = () => {
                     <div
                       style={{
                         borderTop: '1px solid var(--paper-border)',
-                        paddingTop: 6,
+                        paddingTop: 8,
                         display: 'grid',
-                        gap: 4
+                        gridTemplateColumns: 'minmax(0, 1fr)',
+                        gap: 5,
+                        minWidth: 0
                       }}
                     >
                       <div
                         style={{
                           fontFamily: 'var(--font-mono)',
                           fontSize: 9.5,
+                          fontWeight: 700,
                           color: 'var(--ink-muted)',
-                          letterSpacing: '0.06em'
+                          letterSpacing: '0.07em'
                         }}
                       >
                         RECENT RUNS ({saarWalletSummary.ledgerCount} TOTAL)
@@ -4191,25 +4302,35 @@ export const SaarApp: React.FC = () => {
                         <div
                           key={row.id}
                           style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
+                            display: 'grid',
+                            gridTemplateColumns: 'minmax(0, 1fr) auto',
                             alignItems: 'center',
-                            gap: 6,
+                            gap: 10,
+                            padding: '4px 6px',
+                            borderRadius: 5,
+                            background: 'var(--chassis-bg)',
                             fontFamily: 'var(--font-mono)',
                             fontSize: 10,
-                            color: 'var(--ink)'
+                            color: 'var(--ink)',
+                            minWidth: 0
                           }}
                         >
                           <span
+                            title={`${row.capability} · ${row.modelId}`}
                             style={{
+                              minWidth: 0,
                               overflow: 'hidden',
                               textOverflow: 'ellipsis',
                               whiteSpace: 'nowrap'
                             }}
                           >
-                            {row.capability} · {row.modelId}
+                            <span style={{ color: 'var(--wood)', fontWeight: 700 }}>
+                              {row.capability}
+                            </span>
+                            {' · '}
+                            {row.modelId}
                           </span>
-                          <strong style={{ flexShrink: 0 }}>
+                          <strong style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>
                             ${row.actualCostUsd.toFixed(5)}
                           </strong>
                         </div>
