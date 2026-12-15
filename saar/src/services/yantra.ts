@@ -8,12 +8,14 @@ import {
   MediaStorageTier,
   ModelExecutionMeta,
   ModelTextResult,
+  ProviderWalletState,
   RambleTaskOutput,
   registerLocalOnnxLoader,
   RegistryModel,
   RoutingGoal,
   SmaranTaskOutput,
   StorageLocation,
+  WalletLedgerEntry,
   YantraEnvelope,
   YantraMediaDescriptor,
   YantraMediaStore,
@@ -30,9 +32,11 @@ export type {
   CapabilityPlanResult,
   ModelExecutionMeta,
   ModelTextResult,
+  ProviderWalletState,
   RambleTaskOutput,
   RoutingGoal,
   SmaranTaskOutput,
+  WalletLedgerEntry,
   YantraTaskResult,
 };
 
@@ -105,6 +109,74 @@ export const saarTaskRunner = createYantraTaskRunner({
   appId: SAAR_APP_ID,
 });
 
+function estimateTokensFromChars(text?: string): number {
+  const len = (text || '').trim().length;
+  return len > 0 ? Math.max(1, Math.ceil(len / 4)) : 0;
+}
+
+function estimateTextCallCostUsd(modelId: string, inTok: number, outTok: number): number {
+  const low = (modelId || '').toLowerCase();
+  if (low.endsWith(':free') || low === 'openrouter/free' || low.includes('whisper')) return 0;
+  if (low.includes('flash-lite') || low.includes('flash-8b')) {
+    return Number(((inTok * 0.1 + outTok * 0.4) / 1_000_000).toFixed(6));
+  }
+  if (low.includes('gemini') && low.includes('flash')) {
+    return Number(((inTok * 0.3 + outTok * 2.0) / 1_000_000).toFixed(6));
+  }
+  if (low.includes('gemini') && low.includes('pro')) {
+    return Number(((inTok * 1.25 + outTok * 10.0) / 1_000_000).toFixed(6));
+  }
+  if (low.includes('sonnet') || low.includes('gpt-4o') || low.includes('gpt-4.1')) {
+    return Number(((inTok * 2.5 + outTok * 10.0) / 1_000_000).toFixed(6));
+  }
+  if (low.includes('sarvam') || low.includes('mayura')) {
+    return Number(((inTok * 0.25 + outTok * 0.75) / 1_000_000).toFixed(6));
+  }
+  return Number(((inTok * 0.2 + outTok * 0.8) / 1_000_000).toFixed(6));
+}
+
+function estimateAudioSttCostUsd(modelId: string, sizeBytes: number, mimeType?: string): number {
+  const low = (modelId || '').toLowerCase();
+  if (low.includes('whisper') || low.includes('local') || low.endsWith(':free')) return 0;
+  const bytesPerSec = (mimeType || '').includes('wav') ? 32000 : 16000;
+  const estSec = Math.max(5, Math.min(3600, Math.round((sizeBytes || 0) / bytesPerSec)));
+  if (low.includes('dictate')) return Number(((estSec / 60) * 0.008).toFixed(6));
+  if (low.includes('saaras') || low.includes('saarika') || low.includes('transcribe')) {
+    return Number(((estSec / 60) * 0.006).toFixed(6));
+  }
+  const audioTok = Math.round(estSec * 25);
+  return Number(((audioTok * 0.5) / 1_000_000).toFixed(6));
+}
+
+export function recordSaarShrutiLedgerEntry(params: {
+  providerId: string;
+  modelId: string;
+  audio: AudioRecordItem;
+  transcriptText: string;
+  durationMs?: number;
+}): void {
+  if (!yantraRegistry.isVaultUnlocked()) return;
+  try {
+    const actualCostUsd = estimateAudioSttCostUsd(
+      params.modelId,
+      params.audio.sizeBytes || 0,
+      params.audio.mimeType
+    );
+    yantraRegistry.recordWalletLedgerEntry({
+      appId: SAAR_APP_ID,
+      capability: 'shruti',
+      providerId: params.providerId || 'google',
+      modelId: params.modelId,
+      actualCostUsd,
+      outputTokens: estimateTokensFromChars(params.transcriptText),
+      durationMs: params.durationMs,
+      note: params.audio.title,
+    });
+  } catch {
+    // never block Shruti on ledger logging
+  }
+}
+
 export function toYantraAudioDescriptor(
   audio: AudioRecordItem,
   cachedTranscript?: string
@@ -150,6 +222,8 @@ export async function planSaarAudioCapability(params: {
   includeRawTranscript?: boolean;
   offlineMode?: boolean;
   preferredModelId?: string;
+  preferredLlmModelId?: string;
+  strictPreferredModel?: boolean;
 }): Promise<CapabilityPlanResult> {
   const media = toYantraAudioDescriptor(params.audio, params.cachedTranscript);
   return saarTaskRunner.planCapability({
@@ -160,6 +234,8 @@ export async function planSaarAudioCapability(params: {
     includeRawTranscript: params.includeRawTranscript,
     offlineMode: params.offlineMode,
     preferredModelId: params.preferredModelId,
+    preferredLlmModelId: params.preferredLlmModelId,
+    strictPreferredModel: params.strictPreferredModel,
   });
 }
 
@@ -172,6 +248,8 @@ export async function runSaarRambleCapture(params: {
   offlineMode?: boolean;
   whisperSize?: 'base' | 'small';
   preferredModelId?: string;
+  preferredLlmModelId?: string;
+  strictPreferredModel?: boolean;
   signal?: AbortSignal;
   onProgress?: (msg: string) => void;
 }): Promise<YantraTaskResult<RambleTaskOutput>> {
@@ -186,6 +264,8 @@ export async function runSaarRambleCapture(params: {
     offlineMode: params.offlineMode,
     whisperSize: params.whisperSize,
     preferredModelId: params.preferredModelId,
+    preferredLlmModelId: params.preferredLlmModelId,
+    strictPreferredModel: params.strictPreferredModel,
     signal: params.signal,
     onProgress: params.onProgress,
   });
@@ -200,6 +280,8 @@ export async function runSaarDirectSmaran(params: {
   languageHint?: string;
   offlineMode?: boolean;
   preferredModelId?: string;
+  preferredLlmModelId?: string;
+  strictPreferredModel?: boolean;
   signal?: AbortSignal;
   onProgress?: (msg: string) => void;
 }): Promise<YantraTaskResult<SmaranTaskOutput>> {
@@ -215,6 +297,8 @@ export async function runSaarDirectSmaran(params: {
     languageHint: params.languageHint,
     offlineMode: params.offlineMode,
     preferredModelId: params.preferredModelId,
+    preferredLlmModelId: params.preferredLlmModelId,
+    strictPreferredModel: params.strictPreferredModel,
     signal: params.signal,
     onProgress: params.onProgress,
   });
@@ -222,6 +306,18 @@ export async function runSaarDirectSmaran(params: {
 
 export function getSaarWalletSummary() {
   return yantraRegistry.getWalletSummary();
+}
+
+export function getSaarProviderWallets(): Record<string, ProviderWalletState> {
+  return yantraRegistry.getProviderWallets();
+}
+
+export function getSaarWalletLedger(limit = 10): WalletLedgerEntry[] {
+  return yantraRegistry.listWalletLedger(limit);
+}
+
+export async function refreshSaarOpenRouterWallet(): Promise<ProviderWalletState | null> {
+  return yantraRegistry.refreshOpenRouterWallet('openrouter');
 }
 
 export function loadStorageLocation(): StorageLocation {
@@ -307,19 +403,41 @@ export async function runSaarGenerateWithMeta(
   systemPrompt: string,
   userPrompt: string,
   signal?: AbortSignal,
-  onModelResolved?: (meta: ModelExecutionMeta) => void
+  onModelResolved?: (meta: ModelExecutionMeta) => void,
+  capabilityLabel = 'generate'
 ): Promise<ModelTextResult> {
   const check = yantraRegistry.isModelRunnable(modelCatalogId);
   if (!check.ok) {
     throw new Error(check.message || `Model "${modelCatalogId}" is not runnable.`);
   }
-  return yantraModelApi.generateWithMeta({
+  const t0 = Date.now();
+  const res = await yantraModelApi.generateWithMeta({
     modelCatalogId,
     systemPrompt,
     userPrompt,
     signal,
     onModelResolved,
   });
+  if (yantraRegistry.isVaultUnlocked()) {
+    const inTok = estimateTokensFromChars(`${systemPrompt}\n${userPrompt}`);
+    const outTok = estimateTokensFromChars(res.text);
+    const resolvedId = res.meta.resolvedModel || modelCatalogId;
+    try {
+      yantraRegistry.recordWalletLedgerEntry({
+        appId: SAAR_APP_ID,
+        capability: capabilityLabel,
+        providerId: res.meta.providerId || check.labId || 'google',
+        modelId: resolvedId,
+        actualCostUsd: estimateTextCallCostUsd(resolvedId, inTok, outTok),
+        inputTokens: inTok,
+        outputTokens: outTok,
+        durationMs: Date.now() - t0,
+      });
+    } catch {
+      // never break generation on ledger logging
+    }
+  }
+  return res;
 }
 
 export async function runSaarGenerate(
@@ -351,7 +469,8 @@ export async function translateSaarTextWithMeta(
   if (!check.ok) {
     throw new Error(check.message || `Translation model "${modelId}" is not runnable.`);
   }
-  return yantraModelApi.translateWithMeta({
+  const t0 = Date.now();
+  const res = await yantraModelApi.translateWithMeta({
     modelCatalogId: modelId,
     text,
     targetLanguage,
@@ -359,6 +478,26 @@ export async function translateSaarTextWithMeta(
     signal,
     onModelResolved,
   });
+  if (yantraRegistry.isVaultUnlocked()) {
+    const inTok = estimateTokensFromChars(text);
+    const outTok = estimateTokensFromChars(res.text);
+    const resolvedId = res.meta.resolvedModel || modelId;
+    try {
+      yantraRegistry.recordWalletLedgerEntry({
+        appId: SAAR_APP_ID,
+        capability: 'translate',
+        providerId: res.meta.providerId || check.labId || 'sarvam',
+        modelId: resolvedId,
+        actualCostUsd: estimateTextCallCostUsd(resolvedId, inTok, outTok),
+        inputTokens: inTok,
+        outputTokens: outTok,
+        durationMs: Date.now() - t0,
+      });
+    } catch {
+      // never break translation on ledger logging
+    }
+  }
+  return res;
 }
 
 export async function translateSaarText(

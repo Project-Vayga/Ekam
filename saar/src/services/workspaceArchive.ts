@@ -2,7 +2,8 @@ import { ByodStorage } from '@project-yantra/yantra-sdk';
 import {
   EMPTY_VAULT_STATE,
   isExcludedSystemTapeFile,
-  pruneVaultStateWithTombstones
+  pruneVaultStateWithTombstones,
+  registerCloudAudioDownloader
 } from '../common/localStore';
 import { AudioRecordItem, SaarVaultState } from '../types/saar';
 import { yantraAuth, yantraRegistry } from './yantra';
@@ -179,6 +180,149 @@ async function discoverGoogleDriveAudioFiles(
  * from the active Workspace's BYOD folder (Google Drive / OneDrive).
  * No passphrase is required because API keys live separately in the encrypted Ecosystem Key Vault.
  */
+async function discoverOneDriveAudioFiles(
+  folderName?: string,
+  deletedIds: Record<string, string> = {},
+  purgedAudioIds: Record<string, string> = {}
+): Promise<AudioRecordItem[]> {
+  const token =
+    yantraAuth.getCloudAccessToken?.('onedrive') || yantraAuth.getSession()?.accessToken;
+  if (!token) return [];
+  const leaf = (getLeafFolderName(folderName) || folderName || 'SaarWorkspace').replace(/^\/+|\/+$/g, '');
+  try {
+    const encodedFolder = leaf
+      .split('/')
+      .map((s) => encodeURIComponent(s))
+      .join('/');
+    const res = await fetch(
+      `https://graph.microsoft.com/v1.0/me/drive/root:/${encodedFolder}:/children?$top=50`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      value?: Array<{
+        id: string;
+        name: string;
+        size?: number;
+        lastModifiedDateTime?: string;
+        file?: { mimeType?: string };
+      }>;
+    };
+    return (data.value || [])
+      .filter((f) => Boolean(f.file) && !isExcludedSystemTapeFile(f.name, f.file?.mimeType))
+      .filter((f) => {
+        const low = f.name.toLowerCase();
+        const isAudio =
+          (f.file?.mimeType || '').startsWith('audio/') ||
+          /\.(wav|m4a|webm|mp3|aac|ogg|flac)$/i.test(low);
+        if (!isAudio) return false;
+        if (deletedIds[`cloud:${f.id}`] || purgedAudioIds[`cloud:${f.id}`]) return false;
+        const uploadedAudioId = extractUploadedAudioIdFromName(f.name);
+        if (uploadedAudioId && (deletedIds[uploadedAudioId] || purgedAudioIds[uploadedAudioId])) {
+          return false;
+        }
+        return true;
+      })
+      .map((f) => ({
+        id: `odrive_${f.id}`,
+        title: f.name,
+        posture: 'swayam',
+        sourceKind: 'upload',
+        mimeType: f.file?.mimeType || 'audio/wav',
+        sizeBytes: Number(f.size || 0),
+        storagePath: '',
+        cloudFileId: f.id,
+        cloudFileName: f.name,
+        createdAtIso: f.lastModifiedDateTime || new Date().toISOString()
+      })) as AudioRecordItem[];
+  } catch {
+    return [];
+  }
+}
+
+export async function downloadAudioBlobFromWorkspaceArchive(
+  audio: AudioRecordItem
+): Promise<Blob | null> {
+  const ctx = getActiveWorkspaceLocation();
+  if (!ctx || ctx.loc.provider === 'local') return null;
+
+  if (ctx.loc.provider === 'google-drive') {
+    const token =
+      yantraAuth.getCloudAccessToken?.('google-drive') || yantraAuth.getSession()?.accessToken;
+    if (!token) return null;
+    let fileId = audio.cloudFileId || (audio.id.startsWith('gdrive_') ? audio.id.slice(7) : '');
+
+    if (!fileId) {
+      const targetFolderId = await resolveGoogleDriveFolderId(
+        token,
+        ctx.loc.folderId,
+        ctx.loc.folderName
+      );
+      if (targetFolderId) {
+        const clauses = [`name contains '${escapeDriveQueryValue(`tape-${audio.id}`)}'`];
+        if (audio.cloudFileName) {
+          clauses.push(`name = '${escapeDriveQueryValue(audio.cloudFileName)}'`);
+        }
+        if (audio.title && !isExcludedSystemTapeFile(audio.title, audio.mimeType)) {
+          clauses.push(`name = '${escapeDriveQueryValue(audio.title)}'`);
+        }
+        const q = encodeURIComponent(
+          `trashed = false and '${targetFolderId}' in parents and (${clauses.join(' or ')})`
+        );
+        const searchRes = await fetch(
+          `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id)&pageSize=1`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (searchRes.ok) {
+          const data = (await searchRes.json()) as { files?: Array<{ id: string }> };
+          fileId = data.files?.[0]?.id || '';
+        }
+      }
+    }
+
+    if (!fileId) return null;
+    const res = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (!res.ok) return null;
+    return res.blob();
+  }
+
+  if (ctx.loc.provider === 'onedrive') {
+    const token =
+      yantraAuth.getCloudAccessToken?.('onedrive') || yantraAuth.getSession()?.accessToken;
+    if (!token) return null;
+    const fileId = audio.cloudFileId || (audio.id.startsWith('odrive_') ? audio.id.slice(7) : '');
+    if (fileId) {
+      const res = await fetch(
+        `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(fileId)}/content`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (res.ok) return res.blob();
+    }
+    const folder = (getLeafFolderName(ctx.loc.folderName) || ctx.loc.folderName || 'SaarWorkspace').replace(/^\/+|\/+$/g, '');
+    const candidates = [audio.cloudFileName, `tape-${audio.id}.wav`, `tape-${audio.id}.m4a`, audio.title].filter(
+      (x): x is string => Boolean(x)
+    );
+    for (const name of candidates) {
+      const encodedPath = `${folder}/${name}`
+        .split('/')
+        .map((s) => encodeURIComponent(s))
+        .join('/');
+      const res = await fetch(
+        `https://graph.microsoft.com/v1.0/me/drive/root:/${encodedPath}:/content`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (res.ok) return res.blob();
+    }
+  }
+
+  return null;
+}
+
+registerCloudAudioDownloader(downloadAudioBlobFromWorkspaceArchive);
+
 export async function loadWorkspaceArchiveFromCloud(
   localDeletedIds: Record<string, string> = {},
   localPurgedAudioIds: Record<string, string> = {}
@@ -186,13 +330,30 @@ export async function loadWorkspaceArchiveFromCloud(
   const ctx = getActiveWorkspaceLocation();
   if (!ctx || ctx.loc.provider === 'local') return null;
 
+  let resolvedFolderId = ctx.loc.folderId;
+  const leafFolderName = getLeafFolderName(ctx.loc.folderName) || ctx.loc.folderName;
+
+  if (ctx.loc.provider === 'google-drive' && !resolvedFolderId) {
+    const token =
+      yantraAuth.getCloudAccessToken?.('google-drive') || yantraAuth.getSession()?.accessToken;
+    if (token) {
+      resolvedFolderId = await resolveGoogleDriveFolderId(token, ctx.loc.folderId, ctx.loc.folderName);
+      if (resolvedFolderId) {
+        yantraRegistry.saveStorageLocationConfig({
+          ...ctx.loc,
+          folderId: resolvedFolderId
+        });
+      }
+    }
+  }
+
   let manifestState: SaarVaultState | null = null;
   try {
     const picked = await archiveStorage.openVaultOrFile({
       purpose: 'content',
       preferredProvider: ctx.loc.provider,
-      folderId: ctx.loc.folderId,
-      folderName: ctx.loc.folderName,
+      folderId: resolvedFolderId,
+      folderName: leafFolderName,
       acceptFormats: ['json'],
       suggestedFileName: ARCHIVE_MANIFEST_NAME
     });
@@ -205,6 +366,7 @@ export async function loadWorkspaceArchiveFromCloud(
         smarans: Array.isArray(parsed.smarans) ? parsed.smarans : [],
         mannans: Array.isArray(parsed.mannans) ? parsed.mannans : [],
         pdfs: Array.isArray(parsed.pdfs) ? parsed.pdfs : [],
+        sketches: Array.isArray(parsed.sketches) ? parsed.sketches : [],
         deletedIds: parsed.deletedIds || {},
         purgedAudioIds: parsed.purgedAudioIds || {}
       });
@@ -216,13 +378,20 @@ export async function loadWorkspaceArchiveFromCloud(
   const effectiveDeleted = mergeTimestampMaps(manifestState?.deletedIds, localDeletedIds);
   const effectivePurged = mergeTimestampMaps(manifestState?.purgedAudioIds, localPurgedAudioIds);
 
-  if (ctx.loc.provider === 'google-drive') {
-    const discovered = await discoverGoogleDriveAudioFiles(
-      ctx.loc.folderId,
-      ctx.loc.folderName,
-      effectiveDeleted,
-      effectivePurged
-    );
+  if (ctx.loc.provider === 'google-drive' || ctx.loc.provider === 'onedrive') {
+    const discovered =
+      ctx.loc.provider === 'google-drive'
+        ? await discoverGoogleDriveAudioFiles(
+            resolvedFolderId,
+            leafFolderName,
+            effectiveDeleted,
+            effectivePurged
+          )
+        : await discoverOneDriveAudioFiles(
+            leafFolderName,
+            effectiveDeleted,
+            effectivePurged
+          );
     if (discovered.length > 0) {
       const base = manifestState || { ...EMPTY_VAULT_STATE, deletedIds: {}, purgedAudioIds: {} };
       const existingIds = new Set(base.audios.map((a) => a.id));
@@ -277,7 +446,7 @@ export async function saveWorkspaceArchiveToCloud(state: SaarVaultState): Promis
     purpose: 'content',
     preferredProvider: ctx.loc.provider,
     folderId: ctx.loc.folderId,
-    folderName: ctx.loc.folderName,
+    folderName: getLeafFolderName(ctx.loc.folderName) || ctx.loc.folderName,
     suggestedFileName: ARCHIVE_MANIFEST_NAME
   });
 }
@@ -301,7 +470,7 @@ export async function uploadAudioToWorkspaceArchive(
     purpose: 'content',
     preferredProvider: ctx.loc.provider,
     folderId: ctx.loc.folderId,
-    folderName: ctx.loc.folderName,
+    folderName: getLeafFolderName(ctx.loc.folderName) || ctx.loc.folderName,
     suggestedFileName: uploadedName
   });
 
@@ -483,6 +652,7 @@ export function mergeArchiveStates(
     smarans: mergeById(cloud.smarans || [], local.smarans || []),
     mannans: mergeById(cloud.mannans || [], local.mannans || []),
     pdfs: mergeById(cloud.pdfs || [], local.pdfs || []),
+    sketches: mergeById(cloud.sketches || [], local.sketches || []),
     deletedIds: mergedDeletedIds,
     purgedAudioIds: mergedPurgedAudioIds
   });
