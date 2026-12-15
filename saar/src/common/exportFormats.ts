@@ -422,7 +422,12 @@ function buildZipBlob(files: Array<{ name: string; content: string | Uint8Array 
   });
 }
 
-function inlineMarkdownToWordRuns(line: string): string {
+function inlineMarkdownToWordRuns(
+  line: string,
+  baseOpts?: { color?: string; sz?: string; bold?: boolean; italic?: boolean }
+): string {
+  const baseColor = baseOpts?.color || '1C1E21';
+  const baseSz = baseOpts?.sz || '24';
   const tokens: Array<{ text: string; bold?: boolean; italic?: boolean; code?: boolean }> = [];
   const regex = /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g;
   let lastIndex = 0;
@@ -454,11 +459,11 @@ function inlineMarkdownToWordRuns(line: string): string {
       }
       const rPrParts: string[] = [
         '<w:rFonts w:ascii="EB Garamond" w:hAnsi="EB Garamond" w:cs="EB Garamond"/>',
-        '<w:color w:val="1C1E21"/>',
-        '<w:sz w:val="24"/><w:szCs w:val="24"/>',
+        `<w:color w:val="${baseColor}"/>`,
+        `<w:sz w:val="${baseSz}"/><w:szCs w:val="${baseSz}"/>`,
       ];
-      if (t.bold) rPrParts.push('<w:b/>');
-      if (t.italic) rPrParts.push('<w:i/>');
+      if (t.bold || baseOpts?.bold) rPrParts.push('<w:b/>');
+      if (t.italic || baseOpts?.italic) rPrParts.push('<w:i/>');
       return `<w:r><w:rPr>${rPrParts.join('')}</w:rPr><w:t xml:space="preserve">${escapeXml(t.text)}</w:t></w:r>`;
     })
     .join('');
@@ -468,7 +473,7 @@ function buildLogoDrawingRun(): string {
   // 34pt x 34pt = 431800 x 431800 EMUs
   const cx = 431800;
   const cy = 431800;
-  return `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="1" name="Saar Logo"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="1" name="saar-logo.png"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdLogo"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`;
+  return `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="1" name="Saar Logo"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="2" name="saar-logo.png"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdLogo"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`;
 }
 
 function buildDocxBlob(title: string, text: string, meta?: ExportArtifactMeta): Blob {
@@ -520,20 +525,54 @@ function buildDocxBlob(title: string, text: string, meta?: ExportArtifactMeta): 
       continue;
     }
 
-    // Markdown headings
-    const hMatch = trimmed.match(/^(#{1,3})\s+(.*)$/);
-    if (hMatch) {
-      const level = hMatch[1].length;
-      const sz = level === 1 ? '31' : level === 2 ? '27' : '24';
-      const color = level === 1 ? '1C1E21' : '5C4033';
+    // Horizontal rule
+    if (/^[-*_]{3,}$/.test(trimmed)) {
       paragraphs.push(
-        `<w:p><w:pPr><w:spacing w:before="220" w:after="80"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="EB Garamond" w:hAnsi="EB Garamond"/><w:b/><w:color w:val="${color}"/><w:sz w:val="${sz}"/></w:rPr><w:t>${escapeXml(hMatch[2])}</w:t></w:r></w:p>`
+        `<w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="4" w:space="4" w:color="C29B38"/></w:pBdr><w:spacing w:before="120" w:after="160"/></w:pPr></w:p>`
       );
       continue;
     }
 
-    // Bullet / numbered list
-    const bulletMatch = trimmed.match(/^(?:[-*•]|\d+\.)\s+(.*)$/);
+    // Blockquote
+    const bqMatch = trimmed.match(/^>\s+(.*)$/);
+    if (bqMatch) {
+      const bqRuns = inlineMarkdownToWordRuns(bqMatch[1], {
+        color: '5C4033',
+        sz: '23',
+        italic: true,
+      });
+      paragraphs.push(
+        `<w:p><w:pPr><w:pBdr><w:left w:val="single" w:sz="16" w:space="8" w:color="C29B38"/></w:pBdr><w:shd w:val="clear" w:color="auto" w:fill="EFECE4"/><w:ind w:left="200"/><w:spacing w:before="80" w:after="120" w:line="300" w:lineRule="auto"/></w:pPr>${bqRuns}</w:p>`
+      );
+      continue;
+    }
+
+    // Markdown headings (mapped to Word Heading1/2/3 styles for Navigation Pane)
+    const hMatch = trimmed.match(/^(#{1,3})\s+(.*)$/);
+    if (hMatch) {
+      const level = hMatch[1].length;
+      const styleId = level === 1 ? 'Heading1' : level === 2 ? 'Heading2' : 'Heading3';
+      const sz = level === 1 ? '31' : level === 2 ? '27' : '24';
+      const color = level === 1 ? '1C1E21' : '5C4033';
+      const hRuns = inlineMarkdownToWordRuns(hMatch[2], { color, sz, bold: true });
+      paragraphs.push(
+        `<w:p><w:pPr><w:pStyle w:val="${styleId}"/><w:keepNext/><w:spacing w:before="220" w:after="80"/></w:pPr>${hRuns}</w:p>`
+      );
+      continue;
+    }
+
+    // Numbered list (preserves explicit numbering)
+    const numMatch = trimmed.match(/^(\d+\.)\s+(.*)$/);
+    if (numMatch) {
+      const runs = inlineMarkdownToWordRuns(numMatch[2]);
+      paragraphs.push(
+        `<w:p><w:pPr><w:ind w:left="360" w:hanging="220"/><w:spacing w:after="80" w:line="300" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="EB Garamond" w:hAnsi="EB Garamond"/><w:b/><w:color w:val="D8522B"/><w:sz w:val="24"/></w:rPr><w:t xml:space="preserve">${escapeXml(numMatch[1])} </w:t></w:r>${runs}</w:p>`
+      );
+      continue;
+    }
+
+    // Bullet list
+    const bulletMatch = trimmed.match(/^[-*•]\s+(.*)$/);
     if (bulletMatch) {
       const runs = inlineMarkdownToWordRuns(bulletMatch[1]);
       paragraphs.push(
@@ -564,28 +603,92 @@ function buildDocxBlob(title: string, text: string, meta?: ExportArtifactMeta): 
   </w:body>
 </w:document>`;
 
+  const isoNow = new Date().toISOString();
+
+  const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:docDefaults>
+    <w:rPrDefault>
+      <w:rPr>
+        <w:rFonts w:ascii="EB Garamond" w:hAnsi="EB Garamond" w:cs="EB Garamond"/>
+        <w:color w:val="1C1E21"/>
+        <w:sz w:val="24"/>
+        <w:szCs w:val="24"/>
+      </w:rPr>
+    </w:rPrDefault>
+    <w:pPrDefault>
+      <w:pPr>
+        <w:spacing w:after="140" w:line="320" w:lineRule="auto"/>
+      </w:pPr>
+    </w:pPrDefault>
+  </w:docDefaults>
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+    <w:name w:val="Normal"/>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Heading1">
+    <w:name w:val="heading 1"/>
+    <w:basedOn w:val="Normal"/>
+    <w:pPr><w:keepNext/><w:outlineLvl w:val="0"/></w:pPr>
+    <w:rPr><w:b/><w:color w:val="1C1E21"/><w:sz w:val="31"/></w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Heading2">
+    <w:name w:val="heading 2"/>
+    <w:basedOn w:val="Normal"/>
+    <w:pPr><w:keepNext/><w:outlineLvl w:val="1"/></w:pPr>
+    <w:rPr><w:b/><w:color w:val="5C4033"/><w:sz w:val="27"/></w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Heading3">
+    <w:name w:val="heading 3"/>
+    <w:basedOn w:val="Normal"/>
+    <w:pPr><w:keepNext/><w:outlineLvl w:val="2"/></w:pPr>
+    <w:rPr><w:b/><w:color w:val="5C4033"/><w:sz w:val="24"/></w:rPr>
+  </w:style>
+</w:styles>`;
+
+  const corePropsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dc:title>${escapeXml(cleanTitle)}</dc:title>
+  <dc:creator>Saar · Sutra Labs</dc:creator>
+  <dcterms:created xsi:type="dcterms:W3CDTF">${isoNow}</dcterms:created>
+  <dcterms:modified xsi:type="dcterms:W3CDTF">${isoNow}</dcterms:modified>
+</cp:coreProperties>`;
+
+  const appPropsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">
+  <Application>Saar by Sutra Labs</Application>
+</Properties>`;
+
   const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
   <Default Extension="png" ContentType="image/png"/>
   <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
+  <Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>
 </Types>`;
 
   const rootRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>
 </Relationships>`;
 
   const docRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
   <Relationship Id="rIdLogo" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/saar-logo.png"/>
 </Relationships>`;
 
   return buildZipBlob([
     { name: '[Content_Types].xml', content: contentTypesXml },
     { name: '_rels/.rels', content: rootRelsXml },
+    { name: 'docProps/core.xml', content: corePropsXml },
+    { name: 'docProps/app.xml', content: appPropsXml },
     { name: 'word/_rels/document.xml.rels', content: docRelsXml },
+    { name: 'word/styles.xml', content: stylesXml },
     { name: 'word/media/saar-logo.png', content: base64ToUint8Array(SAAR_DOCX_LOGO_PNG_B64) },
     { name: 'word/document.xml', content: documentXml },
   ]);
