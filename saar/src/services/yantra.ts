@@ -1,17 +1,40 @@
 import {
+  CapabilityPlanOption,
+  CapabilityPlanResult,
   createYantraEnvelope,
+  createYantraMediaStore,
+  createYantraTaskRunner,
   formatResolvedModelLabel,
+  MediaStorageTier,
   ModelExecutionMeta,
   ModelTextResult,
+  RambleTaskOutput,
+  registerLocalOnnxLoader,
   RegistryModel,
+  RoutingGoal,
+  SmaranTaskOutput,
   StorageLocation,
   YantraEnvelope,
+  YantraMediaDescriptor,
+  YantraMediaStore,
   YantraModelAPI,
+  YantraTaskResult,
 } from '@project-yantra/yantra-sdk';
+import { resolveAudioPlaybackUrl } from '../common/localStore';
+import { AudioRecordItem } from '../types/saar';
 import { saarAuth, saarStorage, saarVault } from './saarSdkClient';
 
 export { formatResolvedModelLabel };
-export type { ModelExecutionMeta, ModelTextResult };
+export type {
+  CapabilityPlanOption,
+  CapabilityPlanResult,
+  ModelExecutionMeta,
+  ModelTextResult,
+  RambleTaskOutput,
+  RoutingGoal,
+  SmaranTaskOutput,
+  YantraTaskResult,
+};
 
 export const SAAR_APP_ID = 'saar';
 
@@ -25,12 +48,181 @@ export const SAAR_STAGES: { id: SaarStageId; label: string }[] = [
 ];
 
 const STORAGE_LOC_KEY = 'saar_yantra_storage_loc_v2';
+const PROCESSING_GOAL_KEY = 'saar_processing_goal_v1';
+
+// Register bundled @huggingface/transformers loader for offline Whisper inside YantraTaskRunner
+registerLocalOnnxLoader(async () => {
+  const mod = await import('@huggingface/transformers');
+  return {
+    pipeline: mod.pipeline as unknown as NonNullable<
+      Awaited<ReturnType<Parameters<typeof registerLocalOnnxLoader>[0]>>['pipeline']
+    >,
+  };
+});
 
 // Unified singletons shared across SaarApp, YantraKeyringPanel, and CollaborationBar
 export const yantraAuth = saarAuth;
 export const yantraStorage = saarStorage;
 export const yantraRegistry = saarVault;
 export const yantraModelApi = new YantraModelAPI(yantraRegistry);
+
+// Bridge Saar's AudioRecordItem storage into YantraTaskRunner's canonical YantraMediaStore
+const baseSdkMediaStore = createYantraMediaStore();
+const saarAudioRegistry = new Map<string, AudioRecordItem>();
+
+export const saarMediaStore: YantraMediaStore = {
+  ingestAsset: (input, meta) => baseSdkMediaStore.ingestAsset(input, meta),
+  ingestAudio: (input, meta) => baseSdkMediaStore.ingestAudio(input, meta),
+  evictLocalCache: (descriptor) => baseSdkMediaStore.evictLocalCache(descriptor),
+  deleteLocal: (descriptor) => baseSdkMediaStore.deleteLocal(descriptor),
+  async resolveBlob(descriptor, opts) {
+    const audioItem = saarAudioRegistry.get(descriptor.id);
+    if (audioItem) {
+      opts?.onProgress?.(`Loading "${audioItem.title}" from Saar Vault...`);
+      const url = await resolveAudioPlaybackUrl(audioItem);
+      if (!url) {
+        throw new Error(`Audio source "${audioItem.title}" could not be loaded from vault.`);
+      }
+      const res = await fetch(url);
+      if (!res.ok) {
+        throw new Error(`Failed to read audio stream (${res.status}).`);
+      }
+      const blob = await res.blob();
+      const tier: MediaStorageTier = audioItem.storagePath
+        ? 'native_fs'
+        : audioItem.cloudFileId
+        ? 'cloud_only'
+        : 'idb';
+      return { blob, sourceTier: tier };
+    }
+    return baseSdkMediaStore.resolveBlob(descriptor, opts);
+  },
+};
+
+export const saarTaskRunner = createYantraTaskRunner({
+  vaultManager: yantraRegistry,
+  mediaStore: saarMediaStore,
+  appId: SAAR_APP_ID,
+});
+
+export function toYantraAudioDescriptor(
+  audio: AudioRecordItem,
+  cachedTranscript?: string
+): YantraMediaDescriptor {
+  saarAudioRegistry.set(audio.id, audio);
+  return {
+    id: audio.id,
+    title: audio.title,
+    mimeType: audio.mimeType || 'audio/mp4',
+    sizeBytes: audio.sizeBytes || 0,
+    modality: 'audio',
+    localPath: audio.storagePath || undefined,
+    cloudFileId: audio.cloudFileId || undefined,
+    cachedTranscript: cachedTranscript?.trim() || undefined,
+  };
+}
+
+export function loadSaarProcessingGoal(): RoutingGoal {
+  try {
+    const saved = localStorage.getItem(PROCESSING_GOAL_KEY);
+    if (saved === 'cheapest' || saved === 'fastest' || saved === 'best_quality') {
+      return saved;
+    }
+  } catch {
+    // ignore storage read error
+  }
+  return 'cheapest';
+}
+
+export function saveSaarProcessingGoal(goal: RoutingGoal): void {
+  try {
+    localStorage.setItem(PROCESSING_GOAL_KEY, goal);
+  } catch {
+    // ignore storage write error
+  }
+}
+
+export async function planSaarAudioCapability(params: {
+  task: 'ramble' | 'smaran' | 'transcribe';
+  audio: AudioRecordItem;
+  goal: RoutingGoal;
+  cachedTranscript?: string;
+  includeRawTranscript?: boolean;
+  offlineMode?: boolean;
+  preferredModelId?: string;
+}): Promise<CapabilityPlanResult> {
+  const media = toYantraAudioDescriptor(params.audio, params.cachedTranscript);
+  return saarTaskRunner.planCapability({
+    task: params.task,
+    goal: params.goal,
+    media,
+    cachedTranscript: params.cachedTranscript,
+    includeRawTranscript: params.includeRawTranscript,
+    offlineMode: params.offlineMode,
+    preferredModelId: params.preferredModelId,
+  });
+}
+
+export async function runSaarRambleCapture(params: {
+  audio: AudioRecordItem;
+  goal: RoutingGoal;
+  mode?: 'polished_only' | 'dual';
+  planId?: string;
+  languageHint?: string;
+  offlineMode?: boolean;
+  whisperSize?: 'base' | 'small';
+  preferredModelId?: string;
+  signal?: AbortSignal;
+  onProgress?: (msg: string) => void;
+}): Promise<YantraTaskResult<RambleTaskOutput>> {
+  const media = toYantraAudioDescriptor(params.audio);
+  return saarTaskRunner.captureRamble({
+    media,
+    mode: params.mode || 'polished_only',
+    goal: params.goal,
+    planId: params.planId,
+    style: 'rambler',
+    languageHint: params.languageHint,
+    offlineMode: params.offlineMode,
+    whisperSize: params.whisperSize,
+    preferredModelId: params.preferredModelId,
+    signal: params.signal,
+    onProgress: params.onProgress,
+  });
+}
+
+export async function runSaarDirectSmaran(params: {
+  audio: AudioRecordItem;
+  goal: RoutingGoal;
+  cachedTranscript?: string;
+  includeShruti?: boolean;
+  planId?: string;
+  languageHint?: string;
+  offlineMode?: boolean;
+  preferredModelId?: string;
+  signal?: AbortSignal;
+  onProgress?: (msg: string) => void;
+}): Promise<YantraTaskResult<SmaranTaskOutput>> {
+  const media = toYantraAudioDescriptor(params.audio, params.cachedTranscript);
+  const systemPrompt = `You are Saar Smaran. Write strictly in clear, natural English regardless of the spoken language or script. Distill this ${params.audio.posture.toUpperCase()} recording into a structured reflection with key takeaways, decisions, and open questions. Preserve names, technical terms, and nuance accurately.`;
+  return saarTaskRunner.runSmaran({
+    media,
+    cachedTranscript: params.cachedTranscript,
+    includeShruti: params.includeShruti,
+    systemPrompt,
+    goal: params.goal,
+    planId: params.planId,
+    languageHint: params.languageHint,
+    offlineMode: params.offlineMode,
+    preferredModelId: params.preferredModelId,
+    signal: params.signal,
+    onProgress: params.onProgress,
+  });
+}
+
+export function getSaarWalletSummary() {
+  return yantraRegistry.getWalletSummary();
+}
 
 export function loadStorageLocation(): StorageLocation {
   try {
